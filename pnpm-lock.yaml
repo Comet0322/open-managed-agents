@@ -1437,6 +1437,9 @@ importers:
       '@open-managed-agents/linear':
         specifier: workspace:*
         version: link:../linear
+      '@open-managed-agents/litellm-keys':
+        specifier: workspace:*
+        version: link:../litellm-keys
       '@open-managed-agents/managed-agents-adapters-blob':
         specifier: workspace:*
         version: link:../managed-agents-adapters-blob
@@ -2333,6 +2336,8 @@ importers:
       '@open-managed-agents/shared':
         specifier: workspace:*
         version: link:../shared
+
+  packages/litellm-keys: {}
 
   packages/managed-agents-adapters-blob:
     dependencies:

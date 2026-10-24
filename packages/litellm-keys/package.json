@@ -1,0 +1,8 @@
+{
+  "name": "@open-managed-agents/litellm-keys",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": { "typecheck": "tsc --noEmit", "test": "node --experimental-strip-types --test src/broker.test.ts" }
+}

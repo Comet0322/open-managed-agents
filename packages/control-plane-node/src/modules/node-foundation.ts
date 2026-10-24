@@ -39,6 +39,7 @@ import { registerCoreHarnesses } from "@open-managed-agents/agent/harness/builti
 import { resolveHarness } from "@open-managed-agents/agent/harness/registry";
 import { buildTools } from "@open-managed-agents/agent/harness/tools";
 import { createPiModelRuntime, toAiSdkLanguageModel } from "@open-managed-agents/agent/harness/pi-provider";
+import { brokerFromEnv, type LiteLLMKeyBroker } from "@open-managed-agents/litellm-keys";
 import type { PiModelConfig } from "@open-managed-agents/agent/harness/pi-provider";
 
 import { composeSystemPrompt } from "@open-managed-agents/agent/harness/platform-guidance";
@@ -288,6 +289,15 @@ export async function createNodeFoundation(
 
   /** Resolve agent.model (a model_id handle) → wire model + credentials.
    *  Prefer a matching model card; fall back to ANTHROPIC_* env vars. */
+  class LiteLLMCredentialError extends Error {}
+  const litellmKeys: LiteLLMKeyBroker | null = brokerFromEnv(process.env);
+
+  /** Revoke the LiteLLM key minted for a session. */
+  async function releaseModelCreds(session: { id: string; metadata?: Record<string, string> | null }): Promise<void> {
+    const userId = session.metadata?.user_id;
+    if (litellmKeys && userId) await litellmKeys.release(session.id, userId);
+  }
+
   async function resolveNodeModelCreds(
     tenantId: string,
     agentModel: string | {
@@ -295,6 +305,7 @@ export async function createNodeFoundation(
       effort?: "low" | "medium" | "high" | "xhigh" | "max";
       speed?: string;
     },
+    scope?: { sessionId: string; metadata?: Record<string, string> | null },
   ): Promise<{
     wireModel: string;
     apiKey: string;
@@ -307,7 +318,16 @@ export async function createNodeFoundation(
     try {
       const card = await modelCardsService.findByModelId({ tenantId, modelId: handle });
       if (card && !card.archived_at) {
-        const key = await modelCardsService.getApiKey({ tenantId, cardId: card.id });
+        let key = await modelCardsService.getApiKey({ tenantId, cardId: card.id });
+        if (card.provider === "litellm") {
+          // A LiteLLM card never hands the harness its stored key: the key is minted per session, for the
+          // requesting user, and expires. Without a session and a user there is no key (fail closed).
+          const userId = scope?.metadata?.user_id;
+          if (!litellmKeys || !scope || !userId) {
+            throw new LiteLLMCredentialError("LiteLLM model cards need LITELLM_BASE_URL/LITELLM_ADMIN_KEY and a session with metadata.user_id");
+          }
+          key = await litellmKeys.keyFor({ tenantId, sessionId: scope.sessionId, userId, models: [card.model] });
+        }
         if (key) {
           return {
             wireModel: card.model,
@@ -322,6 +342,7 @@ export async function createNodeFoundation(
         }
       }
     } catch (err) {
+      if (err instanceof LiteLLMCredentialError) throw err; // never fall back to a shared key
       console.warn(
         `[model-card] lookup failed, falling back to env: ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -349,8 +370,9 @@ export async function createNodeFoundation(
       provider_options?: Record<string, unknown>;
       speed?: string;
     },
+  scope?: { sessionId: string; metadata?: Record<string, string> | null },
   ) {
-    const creds = await resolveNodeModelCreds(tenantId, agentModel);
+    const creds = await resolveNodeModelCreds(tenantId, agentModel, scope);
     const configuredProviderOptions =
       typeof agentModel === "string"
         ? undefined
@@ -513,6 +535,7 @@ export async function createNodeFoundation(
     realtimeDescription,
     buildSandbox,
     resolveNodeModelCreds,
+    releaseModelCreds,
     buildNodeLanguageModel,
     sessionRegistry,
   };

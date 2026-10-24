@@ -186,6 +186,8 @@ export interface DefaultNodeManagedSessionRunnerDependencies {
     input: ManagedRunnerContext & ManagedRunnerSubagentContext & { sandbox: SandboxExecutor },
   ): Promise<HarnessContext["tools"]>;
   disposeTools?(tools: HarnessContext["tools"]): Promise<void>;
+  /** Called when an execution ends, however it ends (e.g. to revoke per-session model keys). */
+  afterRun?(input: { workspaceId: string; session: Session }): Promise<void>;
   buildHarness(): HarnessInterface;
   buildHarnessContext(input: ManagedRunnerContext & ManagedRunnerSubagentContext & {
     acceptedEvents: NodeManagedSessionRunnerAcceptInput["events"];
@@ -822,6 +824,7 @@ export class DefaultNodeManagedSessionRunner
       } catch (error) {
         finalizationError = error instanceof Error ? error : new Error(String(error));
       }
+      await this.dependencies.afterRun?.({ workspaceId: input.workspaceId, session: input.session }).catch(() => undefined);
       try {
         if (
           !sandboxLost &&

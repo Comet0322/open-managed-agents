@@ -122,6 +122,7 @@ export async function createManagedNodeRuntime(
     filesBlob,
     buildSandbox,
     resolveNodeModelCreds,
+    releaseModelCreds,
     buildNodeLanguageModel,
   } = foundation;
   // ─── Official Managed Sessions composition ─────────────────────────────
@@ -294,7 +295,10 @@ export async function createManagedNodeRuntime(
       }).catch(() => null))?.agent_snapshot?.model;
     if (!agentModel) return null;
     try {
-      const creds = await resolveNodeModelCreds(input.tenantId, agentModel);
+      const creds = await resolveNodeModelCreds(input.tenantId, agentModel, {
+        sessionId: input.sessionId,
+        metadata: managedContext?.session.metadata,
+      });
       return {
         wireModel: creds.wireModel,
         apiKey: creds.apiKey,
@@ -390,10 +394,11 @@ export async function createManagedNodeRuntime(
         const agent = allowAllLegacyHarnessTools(
           toLegacyHarnessAgentConfig(session),
         );
-        const creds = await resolveNodeModelCreds(workspaceId, agent.model);
+        const scope = { sessionId: session.id, metadata: session.metadata };
+        const creds = await resolveNodeModelCreds(workspaceId, agent.model, scope);
         const auxiliary = await resolveNodeManagedAuxiliaryToolModel(
           session,
-          (model) => buildNodeLanguageModel(workspaceId, model),
+          (model) => buildNodeLanguageModel(workspaceId, model, scope),
         );
         return buildTools(agent, sandbox, {
           ANTHROPIC_API_KEY: creds.apiKey,
@@ -411,7 +416,7 @@ export async function createManagedNodeRuntime(
     }),
     outcomes: new NodeManagedOutcomeEvaluator({
       buildModel: ({ workspaceId, session }) =>
-        buildNodeLanguageModel(workspaceId, session.agent.model),
+        buildNodeLanguageModel(workspaceId, session.agent.model, { sessionId: session.id, metadata: session.metadata }),
       judge: async ({ model, system, prompt, abortSignal }) => {
         const result = await generateText({
           model,
@@ -570,13 +575,14 @@ export async function createManagedNodeRuntime(
       }, "Completed Session output could not be published as an Agents API artifact");
     }),
     buildModel: ({ workspaceId, session }) =>
-      buildNodeLanguageModel(workspaceId, session.agent.model),
+      buildNodeLanguageModel(workspaceId, session.agent.model, { sessionId: session.id, metadata: session.metadata }),
     buildTools: async ({ workspaceId, session, environment, sandbox, subagents, delegateToAgent }) => {
       const agent = toLegacyHarnessAgentConfig(session);
-      const creds = await resolveNodeModelCreds(workspaceId, agent.model);
+      const scope = { sessionId: session.id, metadata: session.metadata };
+      const creds = await resolveNodeModelCreds(workspaceId, agent.model, scope);
       const auxiliary = await resolveNodeManagedAuxiliaryToolModel(
         session,
-        (model) => buildNodeLanguageModel(workspaceId, model),
+        (model) => buildNodeLanguageModel(workspaceId, model, scope),
       );
       const tools = await buildTools(agent, sandbox, {
         ANTHROPIC_API_KEY: creds.apiKey,
@@ -601,6 +607,7 @@ export async function createManagedNodeRuntime(
       return tools;
     },
     disposeTools,
+    afterRun: ({ session }) => releaseModelCreds(session),
     buildHarness: () => ({
       run: async (ctx) => {
         await resolveHarness(ctx.agent.harness).run(ctx);
@@ -608,7 +615,10 @@ export async function createManagedNodeRuntime(
     }),
     buildHarnessContext: async (input) => {
       const agent = toLegacyHarnessAgentConfig(input.session);
-      const creds = await resolveNodeModelCreds(input.workspaceId, agent.model);
+      const creds = await resolveNodeModelCreds(input.workspaceId, agent.model, {
+        sessionId: input.session.id,
+        metadata: input.session.metadata,
+      });
       const modelSettings = readHarnessAgentModelSettings(agent.model);
       const pi = createPiModelRuntime({
         model: creds.wireModel,
