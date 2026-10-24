@@ -1,0 +1,346 @@
+// Sandbox adapter for the fenced exec service (spike/managed-sandbox/sandbox/server.py).
+//
+// The service only runs commands for the holder of the current fence token. The runner binds each execution
+// attempt with `bindExecution`: that pushes a fresh token (and the attempt's lease expiry) to the sandbox, which
+// invalidates the previous owner's token and kills the commands it still had running. Aborting the execution
+// (an interrupt or a lost lease) kills the sandbox's running commands too, so cancel does not leave orphans.
+import { execFile } from "node:child_process";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync } from "node:fs";
+import { resolve } from "node:path";
+import { promisify } from "node:util";
+import type { SandboxFactory, SandboxPort } from "@open-managed-agents/sandbox";
+
+const run = promisify(execFile);
+
+export interface ExecutionBinding {
+  generation: number;
+  executionId: string;
+  attemptId: string;
+  /** ISO time at which the attempt's lease runs out; the sandbox refuses a bind whose lease is already over. */
+  expiresAt: string;
+}
+
+export interface SandboxEndpoint {
+  url: string;
+  adminKey: string;
+  destroy(): Promise<void>;
+}
+
+export interface SandboxVolume {
+  hostPath: string;
+  guestPath: string;
+}
+
+export interface SandboxProvisioner {
+  /** `host-bind`: outputs are a host directory mounted into the sandbox. `in-sandbox`: they stay in the sandbox and are read back. */
+  readonly outputs: "host-bind" | "in-sandbox";
+  create(sessionId: string, volumes: readonly SandboxVolume[]): Promise<SandboxEndpoint>;
+}
+
+export class SandboxFencedError extends Error {
+  override readonly name = "SandboxExecutionFencedError";
+}
+
+async function json(res: Response): Promise<Record<string, unknown>> {
+  try {
+    return (await res.json()) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
+
+export class FencedHttpSandbox implements SandboxPort {
+  #token: string | null = null;
+  #envVars: Record<string, string> = {};
+  #endpoint: SandboxEndpoint | null = null;
+  #volumes: SandboxVolume[] = [];
+
+  constructor(
+    private readonly sessionId: string,
+    private readonly provisioner: SandboxProvisioner,
+    private readonly opts: { cwd?: string; outputsRoot?: string } = {},
+  ) {}
+
+  async #ensure(): Promise<SandboxEndpoint> {
+    this.#endpoint ??= await this.provisioner.create(this.sessionId, this.#volumes);
+    return this.#endpoint;
+  }
+
+  sessionOutputMountCapabilities(): { durability: "durable" | "best_effort" } | null {
+    if (this.provisioner.outputs === "in-sandbox") return { durability: "best_effort" };
+    return this.opts.outputsRoot ? { durability: "durable" } : null;
+  }
+
+  /** Outputs are a host directory bind-mounted into the sandbox, so they must be configured before it starts. */
+  async mountSessionOutputs(opts: { tenantId: string; sessionId: string }): Promise<void> {
+    if (this.provisioner.outputs === "in-sandbox") return;
+    if (this.#endpoint) throw new Error("mountSessionOutputs must run before the sandbox starts");
+    if (!this.opts.outputsRoot) throw new Error("outputsRoot is not configured");
+    const hostPath = resolve(this.opts.outputsRoot, opts.tenantId, opts.sessionId);
+    mkdirSync(hostPath, { recursive: true });
+    chmodSync(hostPath, 0o777); // the unprivileged command uid inside the sandbox must be able to write here
+    this.#volumes.push({ hostPath, guestPath: "/mnt/session/outputs" });
+  }
+
+  /** Make this attempt the only holder of the sandbox. Throws if the attempt no longer owns its lease. */
+  async bindExecution(binding: ExecutionBinding, signal?: AbortSignal): Promise<void> {
+    const endpoint = await this.#ensure();
+    const token = "sbx_" + randomBytes(32).toString("base64url");
+    const res = await fetch(`${endpoint.url}/admin/fence`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-admin-key": endpoint.adminKey },
+      body: JSON.stringify({
+        token_sha256: createHash("sha256").update(token).digest("hex"),
+        lease_expires_ms: Date.parse(binding.expiresAt),
+      }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) {
+      const body = await json(res);
+      throw new SandboxFencedError(`sandbox refused execution ${binding.executionId} attempt ${binding.attemptId}: ${String(body.error ?? res.status)}`);
+    }
+    this.#token = token;
+    const kill = () => {
+      this.#token = null;
+      void fetch(`${endpoint.url}/admin/kill`, { method: "POST", headers: { "x-admin-key": endpoint.adminKey } }).catch(() => undefined);
+    };
+    if (signal?.aborted) kill();
+    else signal?.addEventListener("abort", kill, { once: true });
+  }
+
+  async #exec(cmd: string, timeoutSec: number, extraEnv?: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
+    const endpoint = await this.#ensure();
+    if (this.#token === null) throw new SandboxFencedError("sandbox is not bound to an execution");
+    const res = await fetch(`${endpoint.url}/exec`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${this.#token}` },
+      body: JSON.stringify({ cmd, cwd: this.opts.cwd ?? ".", timeout: timeoutSec, env: { ...this.#envVars, ...extraEnv } }),
+      signal: AbortSignal.timeout((timeoutSec + 15) * 1000),
+    });
+    const body = await json(res);
+    if (res.status === 401 || res.status === 409) throw new SandboxFencedError(`sandbox command refused: ${String(body.error ?? res.status)}`);
+    if (res.status === 408) return { code: 124, stdout: "", stderr: "command timed out" };
+    if (!res.ok) throw new Error(`sandbox exec failed: ${res.status} ${String(body.error ?? "")}`);
+    return { code: Number(body.exit_code), stdout: String(body.stdout ?? ""), stderr: String(body.stderr ?? "") };
+  }
+
+  async exec(command: string, timeout?: number): Promise<string> {
+    const r = await this.#exec(command, Math.max(1, Math.ceil((timeout ?? 120_000) / 1000)));
+    const separator = r.stdout.length > 0 && !r.stdout.endsWith("\n") ? "\n" : "";
+    return (r.stdout + (r.stderr ? `${separator}${r.stderr}` : "")).replace(/\s+$/, "") + (r.code !== 0 ? `\n[exit ${r.code}]` : "");
+  }
+
+  async setEnvVars(envVars: Record<string, string>): Promise<void> {
+    this.#envVars = { ...this.#envVars, ...envVars };
+  }
+
+  async readFile(path: string): Promise<string> {
+    const r = await this.#exec('cat -- "$P"', 60, { P: path });
+    if (r.code !== 0) throw new Error(r.stderr.trim() || `read failed: ${path}`);
+    return r.stdout;
+  }
+
+  async readFileBytes(path: string): Promise<Uint8Array> {
+    const r = await this.#exec('base64 -w0 -- "$P"', 60, { P: path });
+    if (r.code !== 0) throw new Error(r.stderr.trim() || `read failed: ${path}`);
+    return Uint8Array.from(Buffer.from(r.stdout, "base64"));
+  }
+
+  async writeFile(path: string, content: string): Promise<string> {
+    return this.writeFileBytes(path, new TextEncoder().encode(content));
+  }
+
+  async writeFileBytes(path: string, bytes: Uint8Array): Promise<string> {
+    const b64 = Buffer.from(bytes).toString("base64");
+    const r = await this.#exec('mkdir -p -- "$(dirname -- "$P")" && printf %s "$B" | base64 -d > "$P"', 60, { P: path, B: b64 });
+    if (r.code !== 0) throw new Error(r.stderr.trim() || `write failed: ${path}`);
+    return path;
+  }
+
+  async destroy(): Promise<void> {
+    this.#token = null;
+    await this.#endpoint?.destroy();
+    this.#endpoint = null;
+  }
+}
+
+/**
+ * One hardened container per session on the local Docker daemon. The admin key is derived from a shared secret and
+ * the session id, so every control-plane replica reaches (and fences) the same container instead of starting its own.
+ */
+export class DockerProvisioner implements SandboxProvisioner {
+  readonly outputs = "host-bind" as const;
+
+  constructor(
+    private readonly adminSecret: string,
+    private readonly image = "managed-sandbox:auth",
+  ) {
+    if (!adminSecret) throw new Error("FENCED_SANDBOX_ADMIN_SECRET (or PLATFORM_ROOT_SECRET) is required");
+  }
+
+  async create(sessionId: string, volumes: readonly SandboxVolume[]): Promise<SandboxEndpoint> {
+    const name = `fsb-${sessionId}`.replace(/[^a-zA-Z0-9_.-]/g, "-");
+    const adminKey = "adm_" + createHmac("sha256", this.adminSecret).update(`sandbox-admin:${sessionId}`).digest("base64url");
+    const destroy = async () => void (await run("docker", ["rm", "-f", name]).catch(() => undefined));
+    const running = await run("docker", ["inspect", "-f", "{{.State.Running}}", name]).then((r) => r.stdout.trim() === "true", () => false);
+    if (!running) {
+      await run("docker", ["rm", "-f", name]).catch(() => undefined);
+      await run("docker", [
+        "run", "-d", "--name", name, "--label", "fenced-http-sandbox=1",
+        "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "KILL",
+        "--security-opt", "no-new-privileges:true", "--memory", "1g", "--cpus", "1", "--pids-limit", "256",
+        ...volumes.flatMap((v) => ["-v", `${v.hostPath}:${v.guestPath}`]),
+        "-e", `SANDBOX_ADMIN_KEY=${adminKey}`, "-e", "SANDBOX_ROOT=/workspace", "-p", "127.0.0.1::7070", this.image,
+      ]);
+    }
+    const { stdout } = await run("docker", ["port", name, "7070/tcp"]);
+    const url = `http://127.0.0.1:${stdout.trim().split("\n")[0]!.split(":").pop()}`;
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      try {
+        if ((await fetch(`${url}/health`)).ok) return { url, adminKey, destroy };
+      } catch { /* not up yet */ }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    await destroy();
+    throw new Error(`sandbox ${name} did not become healthy`);
+  }
+}
+
+async function waitHealthy(url: string, what: string): Promise<void> {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    try {
+      if ((await fetch(`${url}/health`, { signal: AbortSignal.timeout(2000) })).ok) return;
+    } catch { /* not reachable yet (for example kube-proxy has not programmed the NodePort) */ }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`${what} did not become reachable at ${url}`);
+}
+
+function k8sName(sessionId: string): string {
+  const slug = sessionId.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+  return `fsb-${slug}-${createHash("sha256").update(sessionId).digest("hex").slice(0, 8)}`;
+}
+
+export interface K8sOptions {
+  adminSecret: string;
+  image: string;
+  namespace: string;
+  imagePullPolicy: string;
+  /** `nodeport`: reach the pod through a NodePort Service on a node address (control plane outside the cluster). `podip`: in-cluster control plane. */
+  access: "nodeport" | "podip";
+}
+
+/**
+ * One pod per session in a Kubernetes namespace. The pod runs the same fenced exec service; the admin key lives in a
+ * Secret (derived from the shared secret and the session id), the namespace has a deny-all egress NetworkPolicy for
+ * sandbox pods, and the pod gets no service account token.
+ */
+export class K8sProvisioner implements SandboxProvisioner {
+  readonly outputs = "in-sandbox" as const;
+  #policyApplied = false;
+
+  constructor(private readonly o: K8sOptions) {
+    if (!o.adminSecret) throw new Error("FENCED_SANDBOX_ADMIN_SECRET (or PLATFORM_ROOT_SECRET) is required");
+  }
+
+  #kubectl(args: string[], input?: string): Promise<string> {
+    return new Promise((resolveP, reject) => {
+      const child = execFile("kubectl", ["-n", this.o.namespace, ...args], { maxBuffer: 8 << 20 }, (err, stdout, stderr) =>
+        err ? reject(new Error(`kubectl ${args[0]} failed: ${stderr || err.message}`)) : resolveP(stdout));
+      if (input !== undefined) child.stdin?.end(input);
+    });
+  }
+
+  async #ensureNamespacePolicy(): Promise<void> {
+    if (this.#policyApplied) return;
+    await this.#kubectl(["apply", "-f", "-"], JSON.stringify({
+      apiVersion: "networking.k8s.io/v1",
+      kind: "NetworkPolicy",
+      metadata: { name: "fenced-sandbox-deny-egress", namespace: this.o.namespace },
+      spec: { podSelector: { matchLabels: { app: "fenced-sandbox" } }, policyTypes: ["Egress"], egress: [] },
+    }));
+    this.#policyApplied = true;
+  }
+
+  async create(sessionId: string): Promise<SandboxEndpoint> {
+    const name = k8sName(sessionId);
+    const adminKey = "adm_" + createHmac("sha256", this.o.adminSecret).update(`sandbox-admin:${sessionId}`).digest("base64url");
+    const destroy = async () => {
+      await this.#kubectl(["delete", "pod,service,secret", name, "--ignore-not-found", "--wait=false"]).catch(() => undefined);
+    };
+    await this.#ensureNamespacePolicy();
+    // A pod that is being deleted (earlier destroy) must finish going away before the name can be reused.
+    const terminating = await this.#kubectl(["get", "pod", name, "-o", "jsonpath={.metadata.deletionTimestamp}"]).then((t) => t.trim() !== "", () => false);
+    if (terminating) await this.#kubectl(["wait", "--for=delete", `pod/${name}`, "--timeout=60s"]).catch(() => undefined);
+    const exists = await this.#kubectl(["get", "pod", name, "-o", "jsonpath={.status.phase}"]).then((p) => p === "Running" || p === "Pending", () => false);
+    if (!exists) {
+      const labels = { app: "fenced-sandbox", "fenced-sandbox/session": name };
+      await this.#kubectl(["apply", "-f", "-"], JSON.stringify({
+        apiVersion: "v1",
+        kind: "List",
+        items: [
+          { apiVersion: "v1", kind: "Secret", metadata: { name, labels }, stringData: { adminKey } },
+          {
+            apiVersion: "v1", kind: "Pod", metadata: { name, labels },
+            spec: {
+              automountServiceAccountToken: false,
+              enableServiceLinks: false,
+              restartPolicy: "Never",
+              securityContext: { seccompProfile: { type: "RuntimeDefault" } },
+              containers: [{
+                name: "sandbox",
+                image: this.o.image,
+                imagePullPolicy: this.o.imagePullPolicy,
+                ports: [{ containerPort: 7070 }],
+                env: [
+                  { name: "SANDBOX_ADMIN_KEY", valueFrom: { secretKeyRef: { name, key: "adminKey" } } },
+                  { name: "SANDBOX_ROOT", value: "/workspace" },
+                ],
+                securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"], add: ["SETUID", "SETGID", "KILL"] } },
+                resources: { limits: { cpu: "1", memory: "1Gi", "ephemeral-storage": "2Gi" }, requests: { cpu: "100m", memory: "128Mi" } },
+                volumeMounts: [
+                  { name: "workspace", mountPath: "/workspace" },
+                  { name: "outputs", mountPath: "/mnt/session/outputs" },
+                ],
+                readinessProbe: { httpGet: { path: "/health", port: 7070 }, periodSeconds: 1 },
+              }],
+              volumes: [{ name: "workspace", emptyDir: {} }, { name: "outputs", emptyDir: {} }],
+            },
+          },
+          {
+            apiVersion: "v1", kind: "Service", metadata: { name, labels },
+            spec: { type: this.o.access === "nodeport" ? "NodePort" : "ClusterIP", selector: { "fenced-sandbox/session": name }, ports: [{ port: 7070, targetPort: 7070 }] },
+          },
+        ],
+      }));
+    }
+    await this.#kubectl(["wait", "--for=condition=Ready", `pod/${name}`, "--timeout=120s"]);
+    let url: string;
+    if (this.o.access === "podip") {
+      url = `http://${(await this.#kubectl(["get", "pod", name, "-o", "jsonpath={.status.podIP}"])).trim()}:7070`;
+    } else {
+      const port = (await this.#kubectl(["get", "service", name, "-o", "jsonpath={.spec.ports[0].nodePort}"])).trim();
+      const node = (await this.#kubectl(["get", "pod", name, "-o", "jsonpath={.status.hostIP}"])).trim();
+      url = `http://${node}:${port}`;
+    }
+    await waitHealthy(url, `sandbox ${name}`);
+    return { url, adminKey, destroy };
+  }
+}
+
+export const sandboxFactory: SandboxFactory = async (ctx, env) => {
+  const adminSecret = env.FENCED_SANDBOX_ADMIN_SECRET ?? env.PLATFORM_ROOT_SECRET ?? "";
+  const image = env.FENCED_SANDBOX_IMAGE ?? "managed-sandbox:auth";
+  const provisioner = (env.FENCED_SANDBOX_PROVISIONER ?? "docker") === "k8s"
+    ? new K8sProvisioner({
+        adminSecret, image,
+        namespace: env.FENCED_K8S_NAMESPACE ?? "msb",
+        imagePullPolicy: env.FENCED_K8S_IMAGE_PULL_POLICY ?? "IfNotPresent",
+        access: env.FENCED_K8S_ACCESS === "podip" ? "podip" : "nodeport",
+      })
+    : new DockerProvisioner(adminSecret, image);
+  return new FencedHttpSandbox(ctx.sessionId, provisioner, { outputsRoot: ctx.outputsRoot });
+};

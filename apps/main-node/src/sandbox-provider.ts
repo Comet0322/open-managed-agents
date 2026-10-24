@@ -5,6 +5,7 @@ export const SANDBOX_PROVIDER_PATHS = {
   boxrun: "@open-managed-agents/sandbox-adapter-boxrun",
   daytona: "@open-managed-agents/sandbox-adapter-daytona",
   e2b: "@open-managed-agents/sandbox-adapter-e2b",
+  "fenced-http": "@open-managed-agents/sandbox-adapter-fenced-http",
 } as const;
 
 export type NodeSandboxProvider = keyof typeof SANDBOX_PROVIDER_PATHS;

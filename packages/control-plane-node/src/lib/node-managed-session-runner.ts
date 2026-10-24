@@ -535,6 +535,17 @@ export class DefaultNodeManagedSessionRunner
           ...this.dependencies.sandboxLease,
           onRenewFailed: (renewed, error) => recovery.check(renewed, error),
         });
+    // Providers that enforce the fence themselves (the sandbox refuses every other owner and kills the previous
+    // owner's commands) are bound to this attempt before any tool can run.
+    const bindable = rawSandbox as SandboxExecutor & {
+      bindExecution?: (
+        fence: { generation: number; executionId: string; attemptId: string; expiresAt: string },
+        signal: AbortSignal,
+      ) => Promise<void>;
+    };
+    if (input.executionFence !== undefined && typeof bindable.bindExecution === "function") {
+      await bindable.bindExecution(input.executionFence, abortController.signal);
+    }
     const sandbox = input.executionFence === undefined
       ? recovery.sandbox
       : withSandboxExecutionGuard(recovery.sandbox, {
