@@ -50,6 +50,43 @@ async function json(res: Response): Promise<Record<string, unknown>> {
   }
 }
 
+export interface EgressOptions {
+  /** Base URL of the egress proxy as the sandbox sees it, e.g. http://10.96.0.20:8080. */
+  proxyUrl: string;
+  secret: string;
+  /** Git hosts the proxy serves: `gitlab.example.com` (https) or `http://host:port`. */
+  gitHosts: string[];
+  ttlSec?: number;
+}
+
+function b64url(b: Buffer): string {
+  return b.toString("base64url");
+}
+
+/** Capability token the egress proxy verifies (spike/managed-sandbox/egress/cap.py). */
+export function mintEgressToken(secret: string, sessionId: string, ttlSec: number, nowMs = Date.now()): string {
+  const payload = b64url(Buffer.from(JSON.stringify({ s: sessionId, exp: Math.floor(nowMs / 1000) + ttlSec })));
+  return `egr_${payload}.${b64url(createHmac("sha256", secret).update(payload).digest())}`;
+}
+
+/** Per-command environment that points git at the proxy. Nothing is written to the sandbox's files or git config. */
+export function egressEnv(o: EgressOptions, sessionId: string, nowMs = Date.now()): Record<string, string> {
+  const proxy = o.proxyUrl.replace(/\/$/, "");
+  const token = mintEgressToken(o.secret, sessionId, o.ttlSec ?? 900, nowMs);
+  const env: Record<string, string> = { GIT_TERMINAL_PROMPT: "0", EGRESS_PROXY_URL: proxy, EGRESS_TOKEN: token };
+  let n = 0;
+  for (const spec of o.gitHosts) {
+    const [scheme, host] = spec.includes("://") ? (spec.split("://") as [string, string]) : ["https", spec];
+    env[`GIT_CONFIG_KEY_${n}`] = `url.${proxy}/git/${host}/.insteadOf`;
+    env[`GIT_CONFIG_VALUE_${n}`] = `${scheme}://${host}/`;
+    n += 1;
+  }
+  env[`GIT_CONFIG_KEY_${n}`] = `http.${proxy}/.extraHeader`;
+  env[`GIT_CONFIG_VALUE_${n}`] = `X-Egress-Token: ${token}`;
+  env.GIT_CONFIG_COUNT = String(n + 1);
+  return env;
+}
+
 export class FencedHttpSandbox implements SandboxPort {
   #token: string | null = null;
   #envVars: Record<string, string> = {};
@@ -59,7 +96,7 @@ export class FencedHttpSandbox implements SandboxPort {
   constructor(
     private readonly sessionId: string,
     private readonly provisioner: SandboxProvisioner,
-    private readonly opts: { cwd?: string; outputsRoot?: string } = {},
+    private readonly opts: { cwd?: string; outputsRoot?: string; egress?: EgressOptions } = {},
   ) {}
 
   async #ensure(): Promise<SandboxEndpoint> {
@@ -115,7 +152,7 @@ export class FencedHttpSandbox implements SandboxPort {
     const res = await fetch(`${endpoint.url}/exec`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${this.#token}` },
-      body: JSON.stringify({ cmd, cwd: this.opts.cwd ?? ".", timeout: timeoutSec, env: { ...this.#envVars, ...extraEnv } }),
+      body: JSON.stringify({ cmd, cwd: this.opts.cwd ?? ".", timeout: timeoutSec, env: { ...(this.opts.egress ? egressEnv(this.opts.egress, this.sessionId) : {}), ...this.#envVars, ...extraEnv } }),
       signal: AbortSignal.timeout((timeoutSec + 15) * 1000),
     });
     const body = await json(res);
@@ -231,6 +268,8 @@ export interface K8sOptions {
   imagePullPolicy: string;
   /** `nodeport`: reach the pod through a NodePort Service on a node address (control plane outside the cluster). `podip`: in-cluster control plane. */
   access: "nodeport" | "podip";
+  /** Pods labelled `app=egress-proxy` in the namespace the sandbox may reach on this port; with none, the sandbox has no network. */
+  egressProxyPort?: number;
 }
 
 /**
@@ -262,6 +301,18 @@ export class K8sProvisioner implements SandboxProvisioner {
       metadata: { name: "fenced-sandbox-deny-egress", namespace: this.o.namespace },
       spec: { podSelector: { matchLabels: { app: "fenced-sandbox" } }, policyTypes: ["Egress"], egress: [] },
     }));
+    if (this.o.egressProxyPort !== undefined) {
+      await this.#kubectl(["apply", "-f", "-"], JSON.stringify({
+        apiVersion: "networking.k8s.io/v1",
+        kind: "NetworkPolicy",
+        metadata: { name: "fenced-sandbox-allow-egress-proxy", namespace: this.o.namespace },
+        spec: {
+          podSelector: { matchLabels: { app: "fenced-sandbox" } },
+          policyTypes: ["Egress"],
+          egress: [{ to: [{ podSelector: { matchLabels: { app: "egress-proxy" } } }], ports: [{ protocol: "TCP", port: this.o.egressProxyPort }] }],
+        },
+      }));
+    }
     this.#policyApplied = true;
   }
 
@@ -334,13 +385,22 @@ export class K8sProvisioner implements SandboxProvisioner {
 export const sandboxFactory: SandboxFactory = async (ctx, env) => {
   const adminSecret = env.FENCED_SANDBOX_ADMIN_SECRET ?? env.PLATFORM_ROOT_SECRET ?? "";
   const image = env.FENCED_SANDBOX_IMAGE ?? "managed-sandbox:auth";
+  const egress: EgressOptions | undefined = env.EGRESS_PROXY_URL && env.EGRESS_SECRET
+    ? {
+        proxyUrl: env.EGRESS_PROXY_URL,
+        secret: env.EGRESS_SECRET,
+        gitHosts: (env.EGRESS_GIT_HOSTS ?? "").split(",").map((h) => h.trim()).filter(Boolean),
+        ...(env.EGRESS_CAP_TTL_SEC && { ttlSec: Number(env.EGRESS_CAP_TTL_SEC) }),
+      }
+    : undefined;
   const provisioner = (env.FENCED_SANDBOX_PROVISIONER ?? "docker") === "k8s"
     ? new K8sProvisioner({
         adminSecret, image,
         namespace: env.FENCED_K8S_NAMESPACE ?? "msb",
         imagePullPolicy: env.FENCED_K8S_IMAGE_PULL_POLICY ?? "IfNotPresent",
         access: env.FENCED_K8S_ACCESS === "podip" ? "podip" : "nodeport",
+        ...(egress && { egressProxyPort: Number(new URL(egress.proxyUrl).port || 80) }),
       })
     : new DockerProvisioner(adminSecret, image);
-  return new FencedHttpSandbox(ctx.sessionId, provisioner, { outputsRoot: ctx.outputsRoot });
+  return new FencedHttpSandbox(ctx.sessionId, provisioner, { outputsRoot: ctx.outputsRoot, egress });
 };
