@@ -328,9 +328,17 @@ export class DefaultNodeManagedSessionRunner
         if (signal.aborted) throw abortedError(signal);
         return this.dependencies.buildSandbox({ ...context, signal });
       },
-      prepare: (sandbox) => {
-        if (signal.aborted) return Promise.reject(abortedError(signal));
-        return this.dependencies.prepareSandbox?.({ ...context, sandbox, runtimeGeneration, signal }) ?? Promise.resolve();
+      prepare: async (sandbox) => {
+        if (signal.aborted) throw abortedError(signal);
+        // Session inputs (repository clones, files) run commands before the harness starts, so providers that
+        // enforce the fence themselves are bound to this attempt first.
+        const bindable = sandbox as SandboxExecutor & {
+          bindExecution?: (fence: NonNullable<typeof input.executionFence>, signal: AbortSignal) => Promise<void>;
+        };
+        if (input.executionFence !== undefined && typeof bindable.bindExecution === "function") {
+          await bindable.bindExecution(input.executionFence, signal);
+        }
+        await this.dependencies.prepareSandbox?.({ ...context, sandbox, runtimeGeneration, signal });
       },
     });
     const allocation = runtime.acquire();

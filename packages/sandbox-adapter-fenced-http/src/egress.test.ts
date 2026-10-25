@@ -20,3 +20,31 @@ test("git is pointed at the proxy per command, one rewrite per host", () => {
   assert.match(env.GIT_CONFIG_VALUE_2!, /^X-Egress-Token: egr_/);
   assert.ok(!JSON.stringify(env).includes("\"x\""), "secret must not appear");
 });
+
+test("command secrets are held back when an egress proxy supplies credentials", async () => {
+  const { FencedHttpSandbox } = await import("./fenced-http.ts");
+  const calls: Array<Record<string, string>> = [];
+  const provisioner = { outputs: "in-sandbox" as const, create: async () => ({ url: "http://sandbox.invalid", adminKey: "k", destroy: async () => {} }) };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown, init?: { body?: string }) => {
+    const url = String(input);
+    if (url.endsWith("/admin/fence")) return new Response("{}", { status: 200 });
+    if (url.endsWith("/exec")) { calls.push(JSON.parse(init!.body!).env); return Response.json({ exit_code: 0, stdout: "", stderr: "" }); }
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  try {
+    for (const egress of [undefined, { proxyUrl: "http://10.0.0.5:8080", secret: "s", gitHosts: ["gitlab.example.com"] }]) {
+      const sb = new FencedHttpSandbox("sess-1", provisioner, egress ? { egress } : {});
+      sb.registerCommandSecrets("git", { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.x.extraHeader", GIT_CONFIG_VALUE_0: "Authorization: Basic abc" });
+      await sb.bindExecution({ executionId: "e", attemptId: "a", expiresAt: new Date(Date.now() + 60_000).toISOString() } as never);
+      await sb.exec("git clone x");
+      await sb.exec("ls");
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.equal(calls[0]!.GIT_CONFIG_VALUE_0, "Authorization: Basic abc", "without egress the secret reaches git commands");
+  assert.equal(calls[1]!.GIT_CONFIG_VALUE_0, undefined, "but not other commands");
+  assert.match(calls[2]!.GIT_CONFIG_VALUE_0 ?? "", /^https:\/\/gitlab\.example\.com\/$/, "with egress the proxy rewrite stays");
+  assert.ok(!JSON.stringify(calls[2]).includes("Basic abc"), "and the secret is never sent");
+});

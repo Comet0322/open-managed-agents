@@ -90,6 +90,7 @@ export function egressEnv(o: EgressOptions, sessionId: string, nowMs = Date.now(
 export class FencedHttpSandbox implements SandboxPort {
   #token: string | null = null;
   #envVars: Record<string, string> = {};
+  #commandSecrets: Array<{ prefix: string; secrets: Record<string, string> }> = [];
   #endpoint: SandboxEndpoint | null = null;
   #volumes: SandboxVolume[] = [];
 
@@ -163,9 +164,18 @@ export class FencedHttpSandbox implements SandboxPort {
   }
 
   async exec(command: string, timeout?: number): Promise<string> {
-    const r = await this.#exec(command, Math.max(1, Math.ceil((timeout ?? 120_000) / 1000)));
+    const secrets: Record<string, string> = {};
+    // With an egress proxy the sandbox never holds a repository credential: the proxy adds it, and these
+    // (OMA's per-command git Authorization headers) would also clobber the GIT_CONFIG_* that points git at the proxy.
+    if (!this.opts.egress) for (const { prefix, secrets: env } of this.#commandSecrets) if (command.startsWith(prefix)) Object.assign(secrets, env);
+    const r = await this.#exec(command, Math.max(1, Math.ceil((timeout ?? 120_000) / 1000)), secrets);
     const separator = r.stdout.length > 0 && !r.stdout.endsWith("\n") ? "\n" : "";
     return (r.stdout + (r.stderr ? `${separator}${r.stderr}` : "")).replace(/\s+$/, "") + (r.code !== 0 ? `\n[exit ${r.code}]` : "");
+  }
+
+  /** Secrets for commands starting with `commandPrefix`; ignored (never sent to the sandbox) when an egress proxy supplies credentials. */
+  registerCommandSecrets(commandPrefix: string, secrets: Record<string, string>): void {
+    this.#commandSecrets.push({ prefix: commandPrefix, secrets });
   }
 
   async setEnvVars(envVars: Record<string, string>): Promise<void> {
