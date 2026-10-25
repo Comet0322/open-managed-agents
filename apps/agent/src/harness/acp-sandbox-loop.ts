@@ -89,7 +89,7 @@ export class AcpSandboxHarness implements HarnessInterface {
       return;
     }
 
-    const text = extractUserText(ctx.userMessage);
+    const text = turnUserText(ctx.userMessage, runtime.history.getEvents());
     if (!text) {
       this.#emitError(runtime, "Could not extract text from user message — empty turn");
       return;
@@ -226,7 +226,9 @@ export class AcpSandboxHarness implements HarnessInterface {
       const promptText = recoveryReason
         ? buildAcpSemanticRecoveryPrompt(
             runtime.history.getEvents(),
-            ctx.userMessage,
+            ctx.userMessage.content.length > 0
+              ? ctx.userMessage
+              : { type: "user.message", content: [{ type: "text", text }] },
             { reason: recoveryReason },
           )
         : text;
@@ -399,4 +401,21 @@ function extractUserText(message: UserMessageEvent): string {
     .map((block) => block.text)
     .join("\n")
     .trim();
+}
+
+/**
+ * The text for this turn. Hosts that pass the turn's message use it; the Node managed runner passes an empty
+ * message and leaves the turn in history (the Pi harness reads it there), so take the user messages that
+ * arrived after the last agent event.
+ */
+export function turnUserText(userMessage: UserMessageEvent, history: readonly SessionEvent[]): string {
+  const direct = extractUserText(userMessage);
+  if (direct) return direct;
+  const pending: string[] = [];
+  for (let i = history.length - 1; i >= 0; i--) {
+    const event = history[i]!;
+    if (event.type.startsWith("agent.")) break;
+    if (event.type === "user.message") pending.unshift(extractUserText(event as UserMessageEvent));
+  }
+  return pending.filter(Boolean).join("\n");
 }
