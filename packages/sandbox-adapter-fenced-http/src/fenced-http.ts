@@ -4,6 +4,9 @@
 // attempt with `bindExecution`: that pushes a fresh token (and the attempt's lease expiry) to the sandbox, which
 // invalidates the previous owner's token and kills the commands it still had running. Aborting the execution
 // (an interrupt or a lost lease) kills the sandbox's running commands too, so cancel does not leave orphans.
+//
+// `spawnDuplexProcess` runs a long-lived process with live stdio in the sandbox (a harness such as pi-acp under
+// OMA's acp-sandbox harness). It belongs to the binding that started it: a newer bind kills it like a command.
 import { execFile } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
@@ -11,7 +14,13 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { isIP } from "node:net";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
-import type { SandboxFactory, SandboxPort } from "@open-managed-agents/sandbox";
+import type {
+  SandboxDuplexProcess,
+  SandboxDuplexProcessPort,
+  SandboxDuplexProcessSpec,
+  SandboxFactory,
+  SandboxPort,
+} from "@open-managed-agents/sandbox";
 
 const run = promisify(execFile);
 
@@ -59,6 +68,8 @@ export interface EgressOptions {
   /** Git hosts the proxy serves: `gitlab.example.com` (https) or `http://host:port`. */
   gitHosts: string[];
   ttlSec?: number;
+  /** Token lifetime for long-lived processes, which get one token at start (default 6 h; a newer bind kills them anyway). */
+  processTtlSec?: number;
 }
 
 function b64url(b: Buffer): string {
@@ -72,9 +83,9 @@ export function mintEgressToken(secret: string, sessionId: string, ttlSec: numbe
 }
 
 /** Per-command environment that points git at the proxy. Nothing is written to the sandbox's files or git config. */
-export function egressEnv(o: EgressOptions, sessionId: string, nowMs = Date.now()): Record<string, string> {
+export function egressEnv(o: EgressOptions, sessionId: string, nowMs = Date.now(), ttlSec = o.ttlSec ?? 900): Record<string, string> {
   const proxy = o.proxyUrl.replace(/\/$/, "");
-  const token = mintEgressToken(o.secret, sessionId, o.ttlSec ?? 900, nowMs);
+  const token = mintEgressToken(o.secret, sessionId, ttlSec, nowMs);
   const env: Record<string, string> = { GIT_TERMINAL_PROMPT: "0", EGRESS_PROXY_URL: proxy, EGRESS_TOKEN: token };
   let n = 0;
   for (const spec of o.gitHosts) {
@@ -89,7 +100,42 @@ export function egressEnv(o: EgressOptions, sessionId: string, nowMs = Date.now(
   return env;
 }
 
-export class FencedHttpSandbox implements SandboxPort {
+/** Splits the sandbox's NDJSON output stream into stdout/stderr bytes and resolves with the exit. */
+async function pumpOutput(
+  body: ReadableStream<Uint8Array>,
+  stdout: ReadableStreamDefaultController<Uint8Array>,
+  stderr: ReadableStreamDefaultController<Uint8Array>,
+): Promise<{ code: number | null; signal: string | null }> {
+  const close = () => {
+    for (const c of [stdout, stderr]) try { c.close(); } catch { /* already closed */ }
+  };
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        if (!line) continue;
+        const event = JSON.parse(line) as { t: string; b64?: string; code?: number | null; signal?: string | null };
+        if (event.t === "stdout" || event.t === "stderr") {
+          (event.t === "stdout" ? stdout : stderr).enqueue(new Uint8Array(Buffer.from(event.b64 ?? "", "base64")));
+        } else if (event.t === "exit") {
+          close();
+          return { code: event.code ?? null, signal: event.signal ?? null };
+        }
+      }
+    }
+  } catch { /* connection lost: the process is unreachable from here on */ }
+  close();
+  return { code: null, signal: "SIGKILL" };
+}
+
+export class FencedHttpSandbox implements SandboxPort, SandboxDuplexProcessPort {
   #token: string | null = null;
   #envVars: Record<string, string> = {};
   #commandSecrets: Array<{ prefix: string; secrets: Record<string, string> }> = [];
@@ -173,6 +219,65 @@ export class FencedHttpSandbox implements SandboxPort {
     const r = await this.#exec(command, Math.max(1, Math.ceil((timeout ?? 120_000) / 1000)), secrets);
     const separator = r.stdout.length > 0 && !r.stdout.endsWith("\n") ? "\n" : "";
     return (r.stdout + (r.stderr ? `${separator}${r.stderr}` : "")).replace(/\s+$/, "") + (r.code !== 0 ? `\n[exit ${r.code}]` : "");
+  }
+
+  async spawnDuplexProcess(spec: SandboxDuplexProcessSpec): Promise<SandboxDuplexProcess> {
+    const endpoint = await this.#ensure();
+    if (this.#token === null) throw new SandboxFencedError("sandbox is not bound to an execution");
+    const auth = { authorization: `Bearer ${this.#token}` };
+    const env: Record<string, string> = {
+      ...(this.opts.egress ? egressEnv(this.opts.egress, this.sessionId, Date.now(), this.opts.egress.processTtlSec ?? 6 * 3600) : {}),
+      ...this.#envVars,
+    };
+    for (const [name, value] of Object.entries(spec.env ?? {})) {
+      if (value === undefined) delete env[name];
+      else env[name] = value;
+    }
+    const res = await fetch(`${endpoint.url}/proc`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...auth },
+      body: JSON.stringify({ command: spec.command, args: spec.args ?? [], cwd: spec.cwd ?? this.opts.cwd ?? ".", env }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const body = await json(res);
+    if (res.status === 401 || res.status === 409) throw new SandboxFencedError(`sandbox refused process: ${String(body.error ?? res.status)}`);
+    if (!res.ok) throw new Error(`sandbox could not start ${spec.command}: ${String(body.error ?? res.status)}`);
+    const base = `${endpoint.url}/proc/${String(body.id)}`;
+    const post = (path: string, init: RequestInit = {}) => fetch(`${base}/${path}`, { method: "POST", ...init, headers: { ...auth, ...init.headers } });
+
+    // The server pings every 15 s, well inside undici's 300 s gap between body chunks.
+    const output = await fetch(`${base}/output`, { headers: auth });
+    if (!output.ok || !output.body) {
+      await post("kill", { body: JSON.stringify({ signal: "SIGKILL" }) }).catch(() => undefined);
+      throw new Error(`sandbox process output unavailable: ${output.status}`);
+    }
+    let stdoutCtl!: ReadableStreamDefaultController<Uint8Array>;
+    let stderrCtl!: ReadableStreamDefaultController<Uint8Array>;
+    const stdout = new ReadableStream<Uint8Array>({ start: (c) => void (stdoutCtl = c) });
+    const stderr = new ReadableStream<Uint8Array>({ start: (c) => void (stderrCtl = c) });
+    const exited = pumpOutput(output.body, stdoutCtl, stderrCtl);
+    const stdin = new WritableStream<Uint8Array>({
+      async write(chunk) {
+        const r = await post("stdin", { body: chunk });
+        if (!r.ok) throw new Error(`sandbox process stdin rejected: ${r.status}`);
+      },
+      async close() {
+        await post("close");
+      },
+      async abort() {
+        await post("close").catch(() => undefined);
+      },
+    });
+    const within = (ms: number) => Promise.race([exited.then(() => true), new Promise<false>((r) => setTimeout(() => r(false), ms))]);
+    return {
+      stdin, stdout, stderr, exited,
+      kill: async (signal = "SIGTERM") => {
+        await post("kill", { body: JSON.stringify({ signal }) }).catch(() => undefined);
+        if (await within(2_000) || signal === "SIGKILL") return;
+        await post("kill", { body: JSON.stringify({ signal: "SIGKILL" }) }).catch(() => undefined);
+        await within(2_000);
+      },
+    };
   }
 
   /** Secrets for commands starting with `commandPrefix`; ignored (never sent to the sandbox) when an egress proxy supplies credentials. */
@@ -414,6 +519,7 @@ export const sandboxFactory: SandboxFactory = async (ctx, env) => {
         secret: env.EGRESS_SECRET,
         gitHosts: (env.EGRESS_GIT_HOSTS ?? "").split(",").map((h) => h.trim()).filter(Boolean),
         ...(env.EGRESS_CAP_TTL_SEC && { ttlSec: Number(env.EGRESS_CAP_TTL_SEC) }),
+        ...(env.EGRESS_PROCESS_CAP_TTL_SEC && { processTtlSec: Number(env.EGRESS_PROCESS_CAP_TTL_SEC) }),
       }
     : undefined;
   const provisioner = (env.FENCED_SANDBOX_PROVISIONER ?? "docker") === "k8s"
