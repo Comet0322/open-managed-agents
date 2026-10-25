@@ -184,6 +184,9 @@ export function loadNodeConfig(env: NodeEnvironment): NodeConfig {
       secret: env.BETTER_AUTH_SECRET,
       cookieDomain: env.AUTH_COOKIE_DOMAIN,
       requireEmailVerify: flag("AUTH_REQUIRE_EMAIL_VERIFY"),
+      signUpAllowedEmails: env.AUTH_SIGNUP_ALLOWED_EMAILS === undefined
+        ? undefined
+        : env.AUTH_SIGNUP_ALLOWED_EMAILS.split(",").map((e) => e.trim()).filter(Boolean),
       google: { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET },
       github: { clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET },
     },

@@ -56,6 +56,8 @@ export interface NodeConfig {
     secret: string | undefined;
     cookieDomain: string | undefined;
     requireEmailVerify: boolean;
+    /** Emails allowed to create a user; undefined leaves sign-up open. */
+    signUpAllowedEmails: string[] | undefined;
     google: { clientId: string | undefined; clientSecret: string | undefined };
     github: { clientId: string | undefined; clientSecret: string | undefined };
   };

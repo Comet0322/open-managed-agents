@@ -11,6 +11,7 @@
 // "sign up auto-creates a workspace" flow runs on either runtime.
 
 import { betterAuth } from "better-auth";
+import { APIError } from "better-auth/api";
 import { emailOTP, genericOAuth } from "better-auth/plugins";
 import type { EmailSender } from "@open-managed-agents/email";
 import { buildSocialProviders } from "@open-managed-agents/shared";
@@ -88,6 +89,10 @@ export interface BuildBetterAuthOpts {
   /** When true, sign-up requires email verification before the user is
    *  signed in. Default: false on self-host (no SMTP path), true on CF prod. */
   requireEmailVerify?: boolean;
+  /** When set, only these email addresses (compared case-insensitively) can
+   *  create a user, by any sign-in method. Existing users sign in as usual.
+   *  Unset means anyone can sign up. An empty list closes sign-up entirely. */
+  signUpAllowedEmails?: readonly string[];
   /** Cross-subdomain cookie domain (e.g. ".openma.dev"). Skip for default
    *  per-host scoping. */
   cookieDomain?: string;
@@ -131,6 +136,10 @@ export function buildBetterAuth(opts: BuildBetterAuthOpts) {
   const emailPassword = opts.emailPassword ?? true;
   const oidcProviders = opts.oidcProviders ?? [];
   validateOidcSignInProviders(oidcProviders);
+
+  const allowedEmails = opts.signUpAllowedEmails
+    ? new Set(opts.signUpAllowedEmails.map((e) => e.trim().toLowerCase()))
+    : null;
 
   const plugins: unknown[] = [];
   if (oidcProviders.length > 0) {
@@ -239,6 +248,11 @@ export function buildBetterAuth(opts: BuildBetterAuthOpts) {
     databaseHooks: {
       user: {
         create: {
+          before: async (user: { email?: string | null }) => {
+            if (allowedEmails && !allowedEmails.has((user.email ?? "").trim().toLowerCase())) {
+              throw new APIError("FORBIDDEN", { message: "Sign-up is closed for this address" });
+            }
+          },
           after: async (user: { id: string; name?: string | null; email?: string | null }) => {
             try {
               await opts.ensureTenant(user);

@@ -119,6 +119,10 @@ describe("loadNodeConfig", () => {
     });
     expect(config.auth.disabled).toBe(true);
     expect(config.auth.requireEmailVerify).toBe(true);
+    expect(config.auth.signUpAllowedEmails).toBeUndefined();
+    expect(loadNodeConfig({ ...minimal, AUTH_SIGNUP_ALLOWED_EMAILS: " Admin@Corp.test, ,b@corp.test" }).auth.signUpAllowedEmails)
+      .toEqual(["Admin@Corp.test", "b@corp.test"]);
+    expect(loadNodeConfig({ ...minimal, AUTH_SIGNUP_ALLOWED_EMAILS: "" }).auth.signUpAllowedEmails).toEqual([]);
     expect(config.feishuWsRunner).toBe(true);
     expect(config.memoryQueue).toBe("disabled");
     expect(config.dreamCurator).toBe("dedup");
