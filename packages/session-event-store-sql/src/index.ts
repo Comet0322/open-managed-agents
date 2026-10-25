@@ -276,7 +276,7 @@ export class SqlSessionEventStore
                     failure = 'interrupted before execution',
                     revision = revision + 1
               WHERE workspace_id = ? AND session_id = ? AND state = 'queued'
-                AND (? IS NULL OR lane_id = ?)
+                AND (CAST(? AS TEXT) IS NULL OR lane_id = ?)
                 AND EXISTS (
                   SELECT 1 FROM managed_sessions
                    WHERE workspace_id = ? AND id = ? AND revision = ?
@@ -300,7 +300,7 @@ export class SqlSessionEventStore
                     revision = revision + 1
               WHERE workspace_id = ? AND session_id = ? AND state = 'running'
                 AND lease_expires_at_ms <= ?
-                AND (? IS NULL OR lane_id = ?)
+                AND (CAST(? AS TEXT) IS NULL OR lane_id = ?)
                 AND EXISTS (
                   SELECT 1 FROM managed_sessions
                    WHERE workspace_id = ? AND id = ? AND revision = ?
@@ -323,7 +323,7 @@ export class SqlSessionEventStore
                   revision = revision + 1
             WHERE workspace_id = ? AND session_id = ? AND state = 'running'
               AND lease_expires_at_ms > ?
-              AND (? IS NULL OR lane_id = ?)
+              AND (CAST(? AS TEXT) IS NULL OR lane_id = ?)
               AND EXISTS (
                 SELECT 1 FROM managed_sessions
                  WHERE workspace_id = ? AND id = ? AND revision = ?
