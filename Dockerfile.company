@@ -1,0 +1,7 @@
+# OMA main-node plus the kubectl the fenced-http K8s provisioner shells out to.
+# Build the base first:  docker build -f apps/main-node/Dockerfile -t openma/main-node:dev .
+# Then:                  docker build -f Dockerfile.company -t oma-company:dev --build-context tools=<dir with kubectl> .
+FROM openma/main-node:dev
+USER root
+COPY --from=tools kubectl /usr/local/bin/kubectl
+USER node

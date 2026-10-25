@@ -470,13 +470,16 @@ export class SqlSessionExecutionStore
     id: string;
     revision: number | string;
   } | null> {
+    // Optional filters are added only when given: Postgres cannot type an untyped NULL in `? IS NULL`.
+    const filters = [
+      { column: "candidate.workspace_id", value: input.workspaceId },
+      { column: "candidate.session_id", value: input.sessionId },
+      { column: "candidate.lane_id", value: input.laneId },
+    ].filter((f): f is { column: string; value: string } => f.value !== undefined && f.value !== null);
     return this.sql.prepare(`
       SELECT candidate.workspace_id, candidate.session_id, candidate.id, candidate.revision
         FROM managed_session_executions AS candidate
-       WHERE (? IS NULL OR candidate.workspace_id = ?)
-         AND (? IS NULL OR candidate.session_id = ?)
-         AND (? IS NULL OR candidate.lane_id = ?)
-         AND (candidate.state = 'queued' OR (candidate.state = 'running'
+       WHERE ${filters.map((f) => `${f.column} = ? AND `).join("")}(candidate.state = 'queued' OR (candidate.state = 'running'
            AND candidate.lease_expires_at_ms <= ? AND candidate.owner_id <> ?))
          AND candidate.attempt_count < candidate.max_attempts
          AND candidate.deadline_at_ms > ?
@@ -499,9 +502,7 @@ export class SqlSessionExecutionStore
        ORDER BY candidate.admitted_at_ms ASC, candidate.id ASC
        LIMIT 1
     `).bind(
-      input.workspaceId ?? null, input.workspaceId ?? null,
-      input.sessionId ?? null, input.sessionId ?? null,
-      input.laneId ?? null, input.laneId ?? null,
+      ...filters.map((f) => f.value),
       claimedAt, input.ownerId, claimedAt,
       ...(serial ? [claimedAt] : []),
     ).first<{
@@ -756,20 +757,21 @@ export class SqlSessionExecutionStore
     requestedAt: string;
   }): Promise<{ type: "requested" | "idle" }> {
     const requestedAt = timestamp(input.requestedAt, "interrupt request");
+    const laneFilter = input.laneId == null ? "" : "AND lane_id = ?";
+    const laneArgs = input.laneId == null ? [] : [input.laneId];
     const queued = this.sql.prepare(`
       UPDATE managed_session_executions
          SET state = 'cancelled', settled_at_ms = ?,
              interrupt_requested_at_ms = COALESCE(interrupt_requested_at_ms, ?),
              failure = 'interrupted before execution', revision = revision + 1
        WHERE workspace_id = ? AND session_id = ? AND state = 'queued'
-         AND (? IS NULL OR lane_id = ?)
+         ${laneFilter}
     `).bind(
       requestedAt,
       requestedAt,
       input.workspaceId,
       input.sessionId,
-      input.laneId ?? null,
-      input.laneId ?? null,
+      ...laneArgs,
     );
     const expired = this.sql.prepare(`
       UPDATE managed_session_executions
@@ -779,15 +781,14 @@ export class SqlSessionExecutionStore
              revision = revision + 1
        WHERE workspace_id = ? AND session_id = ? AND state = 'running'
          AND lease_expires_at_ms <= ?
-         AND (? IS NULL OR lane_id = ?)
+         ${laneFilter}
     `).bind(
       requestedAt,
       requestedAt,
       input.workspaceId,
       input.sessionId,
       requestedAt,
-      input.laneId ?? null,
-      input.laneId ?? null,
+      ...laneArgs,
     );
     const active = this.sql.prepare(`
       UPDATE managed_session_executions
@@ -795,14 +796,13 @@ export class SqlSessionExecutionStore
              revision = revision + 1
        WHERE workspace_id = ? AND session_id = ? AND state = 'running'
          AND lease_expires_at_ms > ?
-         AND (? IS NULL OR lane_id = ?)
+         ${laneFilter}
     `).bind(
       requestedAt,
       input.workspaceId,
       input.sessionId,
       requestedAt,
-      input.laneId ?? null,
-      input.laneId ?? null,
+      ...laneArgs,
     );
     const results = await this.sql.batch([queued, expired, active]);
     return results.reduce((total, result) => total + result.meta.changes, 0) === 0

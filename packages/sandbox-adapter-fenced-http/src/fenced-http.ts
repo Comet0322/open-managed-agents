@@ -6,7 +6,9 @@
 // (an interrupt or a lost lease) kills the sandbox's running commands too, so cancel does not leave orphans.
 import { execFile } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
+import { lookup } from "node:dns/promises";
 import { chmodSync, mkdirSync } from "node:fs";
+import { isIP } from "node:net";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import type { SandboxFactory, SandboxPort } from "@open-managed-agents/sandbox";
@@ -392,12 +394,23 @@ export class K8sProvisioner implements SandboxProvisioner {
   }
 }
 
+/**
+ * Sandbox pods have no DNS (deny-all egress), so the proxy URL they get must carry an address. The control plane
+ * resolves a Service name once, here; a ClusterIP lives as long as its Service.
+ */
+export async function resolveProxyUrl(raw: string): Promise<string> {
+  const u = new URL(raw);
+  if (isIP(u.hostname) || isIP(u.hostname.replace(/^\[|\]$/g, ""))) return raw;
+  u.hostname = (await lookup(u.hostname, { family: 4 })).address;
+  return u.toString().replace(/\/$/, "");
+}
+
 export const sandboxFactory: SandboxFactory = async (ctx, env) => {
   const adminSecret = env.FENCED_SANDBOX_ADMIN_SECRET ?? env.PLATFORM_ROOT_SECRET ?? "";
   const image = env.FENCED_SANDBOX_IMAGE ?? "managed-sandbox:auth";
   const egress: EgressOptions | undefined = env.EGRESS_PROXY_URL && env.EGRESS_SECRET
     ? {
-        proxyUrl: env.EGRESS_PROXY_URL,
+        proxyUrl: await resolveProxyUrl(env.EGRESS_PROXY_URL),
         secret: env.EGRESS_SECRET,
         gitHosts: (env.EGRESS_GIT_HOSTS ?? "").split(",").map((h) => h.trim()).filter(Boolean),
         ...(env.EGRESS_CAP_TTL_SEC && { ttlSec: Number(env.EGRESS_CAP_TTL_SEC) }),
