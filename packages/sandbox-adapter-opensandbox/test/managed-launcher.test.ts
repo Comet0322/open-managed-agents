@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 // @ts-expect-error -- plain ESM shipped into images, no type declarations
-import { State, VERSION, checkSpec, holderBinding, inspect, kill, readRequest, start, status, trustedFile } from "../template/managed-launcher.mjs";
+import { DEFAULT_PATH, State, VERSION, checkSpec, holderBinding, inspect, kill, logFile, readRequest, start, status, trustedFile } from "../template/managed-launcher.mjs";
 
 const launcher = fileURLToPath(new URL("../template/managed-launcher.mjs", import.meta.url));
 const states: { dir: string; read(): { records: { pid: number }[] } }[] = [];
@@ -70,6 +70,20 @@ describe("trusted OpenSandbox management launcher", () => {
     expect(s.record(next.id)).toMatchObject({ exitCode: 0, signal: null });
     // No credential handoff is left behind.
     expect(fs.readdirSync(s.dir).filter(name => name.endsWith(".spec.json"))).toEqual([]);
+  });
+
+  it("adds a default PATH only when the environment has none, and keeps the output", async () => {
+    const s = state();
+    const script = `console.log(JSON.stringify(process.env)); console.error("to stderr");`;
+    const bare = await start(s, { spec: { command: process.execPath, args: ["-e", script], env: { ONLY: "x" } } }, trusted);
+    await until(() => s.record(bare.id)?.status === "exited");
+    const log = fs.readFileSync(logFile(s, bare.id), "utf8");
+    expect(JSON.parse(log.split("\n")[0]!)).toEqual({ ONLY: "x", PATH: DEFAULT_PATH });
+    expect(log).toContain("to stderr");
+    expect(fs.statSync(logFile(s, bare.id)).mode & 0o777).toBe(0o600);
+    const own = await start(s, { spec: { command: process.execPath, args: ["-e", script], env: { PATH: "/only/here" } } }, trusted);
+    await until(() => s.record(own.id)?.status === "exited");
+    expect(JSON.parse(fs.readFileSync(logFile(s, own.id), "utf8").split("\n")[0]!)).toEqual({ PATH: "/only/here" });
   });
 
   it("stays busy while the group lives after its leader exited", async () => {

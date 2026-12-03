@@ -9,8 +9,9 @@
 //
 // The request file is written owner-only by the adapter and removed here
 // after reading. A start replaces the environment entirely before exec (no
-// shell, no inherited variables), puts the process in its own process group
-// and keeps a supervisor that records its exit. One management slot per
+// shell, no inherited variables; a default PATH only when it gives none),
+// puts the process in its own process group, keeps its output in a private
+// log and keeps a supervisor that records its exit. One management slot per
 // sandbox; every operation names a process by its id and epoch (fresh for
 // each container, a snapshot restore included), and its identity when one
 // was bound. The contract is the E2B launcher's: a busy slot answers exactly
@@ -36,6 +37,10 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const IDENTITY_KEYS = ["workspaceId", "sessionId", "workId", "attemptId"];
 const STALE_MS = 30_000;
 const KEEP = 32; // past processes kept answerable, as E2B keeps its children
+// The only variable a start adds, and only when its environment has none:
+// without it `#!/usr/bin/env node` and every shell lookup fail.
+export const DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const MAX_LOG = 8 << 20;
 
 function fail(message) { return Object.assign(new Error(message), { rejected: true }); }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -255,6 +260,9 @@ function busy(record) {
 
 function handoffFile(state, id) { return path.join(state.dir, `${id}.spec.json`); }
 
+/** The process's stdout and stderr, private to the launcher's user. */
+export function logFile(state, id) { return path.join(state.dir, `${id}.log`); }
+
 /** Removes credential handoffs no supervisor took. */
 function sweepHandoffs(state) {
   for (const name of fs.readdirSync(state.dir)) {
@@ -275,7 +283,10 @@ export async function start(state, request, { launcher = fileURLToPath(import.me
   const epoch = await state.update(data => {
     // Busy while the last process or anything left in its group runs.
     if (busy(data.records.find(record => record.id === data.current))) throw fail(BUSY);
-    data.records = [...data.records, { id, pid: 0, identity, ...(holder ? { holder } : {}), status: "starting", claimedAt: Date.now() }].slice(-KEEP);
+    const records = [...data.records, { id, pid: 0, identity, ...(holder ? { holder } : {}), status: "starting", claimedAt: Date.now() }];
+    // A process no longer answerable keeps no log.
+    for (const gone of records.slice(0, -KEEP)) fs.rmSync(logFile(state, gone.id), { force: true });
+    data.records = records.slice(-KEEP);
     data.current = id;
     return data.epoch;
   });
@@ -312,7 +323,27 @@ async function persist(state, change) {
   return undefined;
 }
 
-/** The supervisor: exec the spec with exactly its environment, record exit. */
+/** Keeps a log from filling the disk: past MAX_LOG it is cut to its tail
+ * half, checked while the process runs. */
+function capLog(file) {
+  const timer = setInterval(() => {
+    try {
+      const size = fs.statSync(file).size;
+      if (size <= MAX_LOG) return;
+      const keep = Buffer.alloc(MAX_LOG / 2);
+      const fd = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW);
+      try {
+        fs.readSync(fd, keep, 0, keep.length, size - keep.length);
+        fs.ftruncateSync(fd, 0);
+        fs.writeSync(fd, keep, 0, keep.length, 0);
+      } finally { fs.closeSync(fd); }
+    } catch { /* gone */ }
+  }, 10_000);
+  timer.unref();
+}
+
+/** The supervisor: exec the spec with exactly its environment (and a
+ * default PATH when it has none), record exit. */
 export async function supervise(state, id) {
   const handoff = handoffFile(state, id);
   let spec;
@@ -324,8 +355,13 @@ export async function supervise(state, id) {
   if (!(await persist(state, data => mine(data)?.status === "starting"))) return;
   let child;
   try {
-    // No pipes: the process talks to its control plane directly.
-    child = spawn(spec.command, spec.args, { env: spec.env, cwd: spec.cwd, detached: true, stdio: "ignore" });
+    // No pipes: the process talks to its control plane directly. Its output
+    // goes to a private file, which is all there is to read when it fails.
+    const out = fs.openSync(logFile(state, id), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW, 0o600);
+    const env = spec.env.PATH === undefined ? { ...spec.env, PATH: DEFAULT_PATH } : spec.env;
+    try { child = spawn(spec.command, spec.args, { env, cwd: spec.cwd, detached: true, stdio: ["ignore", out, out] }); }
+    finally { fs.closeSync(out); }
+    capLog(logFile(state, id));
   } catch {
     await persist(state, data => { const record = mine(data); if (record) record.status = "failed"; });
     return;

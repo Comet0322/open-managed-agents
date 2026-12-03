@@ -190,8 +190,12 @@ or in execd's command environment. The launcher:
 - refuses to run unless it is itself a regular, root-owned file that no one
   else can write, and refuses a command that is not one;
 - starts the command without a shell, with exactly the replacement
-  environment (session variables from `setEnvVars` never reach it), in its own
-  process group, under a detached supervisor that records its exit;
+  environment (session variables from `setEnvVars` never reach it; a
+  standard `PATH` is added only when the environment has none, as
+  Environment Work's runner spec does), in its own process group, under a
+  detached supervisor that records its exit. Its stdout and stderr go to
+  `<state dir>/<id>.log` (private, cut to its last 4 MiB past 8 MiB), the
+  place to look when a runner fails;
 - keeps one management slot per sandbox. A second start while the process
   runs is rejected with `management worker busy`, which Environment Work
   recovers from;
