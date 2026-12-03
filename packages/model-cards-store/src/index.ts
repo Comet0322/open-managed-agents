@@ -16,6 +16,7 @@ export * from "./pricing";
 export * from "./errors";
 export * from "./ports";
 export * from "./resolve-credentials";
+export * from "./session-metadata-headers";
 export { ModelCardService } from "./service";
 export type { ModelCardServiceDeps } from "./service";
 

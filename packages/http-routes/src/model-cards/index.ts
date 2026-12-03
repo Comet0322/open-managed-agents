@@ -4,7 +4,13 @@
 // Console Model Cards page works against CF and main-node without branching.
 
 import { Hono } from "hono";
-import { validateModelPricing, type ModelPricing } from "@open-managed-agents/model-cards-store";
+import {
+  joinModelCardHeaders,
+  splitModelCardHeaders,
+  validateModelCardHeaders,
+  validateModelPricing,
+  type ModelPricing,
+} from "@open-managed-agents/model-cards-store";
 import {
   ModelCardDuplicateModelIdError,
   ModelCardNotFoundError,
@@ -27,7 +33,7 @@ function toApiShape(card: ModelCardRow) {
     provider: card.provider,
     api_key_preview: card.api_key_preview,
     base_url: card.base_url ?? undefined,
-    custom_headers: card.custom_headers ?? undefined,
+    custom_headers: joinModelCardHeaders(card.custom_headers, card.session_metadata_headers) ?? undefined,
     pi_config: card.pi_config ?? undefined,
     pricing: card.pricing ?? undefined,
     is_default: card.is_default,
@@ -60,7 +66,7 @@ async function probeModelCard(opts: {
   const url = modelCardProbeUrl(opts.provider, opts.baseUrl);
   const headers: Record<string, string> = {
     "content-type": "application/json",
-    ...(opts.customHeaders ?? {}),
+    ...(splitModelCardHeaders(opts.customHeaders).literal ?? {}),
   };
   let body: string;
   if (isAnt) {
@@ -164,6 +170,9 @@ export function buildModelCardRoutes(deps: ModelCardRoutesDeps) {
       && (body.pi_config === null || typeof body.pi_config !== "object" || Array.isArray(body.pi_config))
     ) {
       return c.json({ error: "pi_config must be a JSON object" }, 400);
+    }
+    try { validateModelCardHeaders(body.custom_headers); } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
     }
     let pricing: ModelPricing | null = null;
     if (body.pricing !== undefined && body.pricing !== null) {
@@ -286,6 +295,9 @@ export function buildModelCardRoutes(deps: ModelCardRoutesDeps) {
       && (typeof body.pi_config !== "object" || Array.isArray(body.pi_config))
     ) {
       return c.json({ error: "pi_config must be a JSON object or null" }, 400);
+    }
+    try { validateModelCardHeaders(body.custom_headers); } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
     }
     let pricingUpdate: ModelPricing | null | undefined;
     if (body.pricing === null) pricingUpdate = null;

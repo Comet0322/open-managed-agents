@@ -2,6 +2,7 @@
 // UNIQUE semantics + atomic clear-then-set behavior of the D1 adapter so tests
 // catch the same constraint violations.
 
+import { splitModelCardHeaders } from "./session-metadata-headers";
 import {
   ModelCardDefaultConflictError,
   ModelCardDuplicateModelIdError,
@@ -337,7 +338,8 @@ function toRow(c: InMemModelCard): ModelCardRow {
     model: c.model,
     provider: c.provider,
     base_url: c.base_url,
-    custom_headers: c.custom_headers,
+    custom_headers: splitModelCardHeaders(c.custom_headers).literal,
+    session_metadata_headers: splitModelCardHeaders(c.custom_headers).fromSessionMetadata,
     pi_config: c.pi_config,
     pricing: c.pricing,
     api_key_preview: c.api_key_preview,

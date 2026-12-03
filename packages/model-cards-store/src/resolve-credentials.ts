@@ -20,6 +20,9 @@ export interface ResolvedWorkspaceModelCredentials {
   baseURL?: string;
   provider: string;
   customHeaders?: Record<string, string>;
+  /** Header → Session metadata key, for the hosted inference proxy only
+   *  (session-metadata-headers.ts). */
+  sessionMetadataHeaders?: Record<string, string>;
   piConfig?: Record<string, unknown>;
   cardId: string;
 }
@@ -68,6 +71,7 @@ export async function resolveWorkspaceModelCredentials(
     baseURL: card.base_url ?? undefined,
     provider: card.provider,
     customHeaders: card.custom_headers ?? undefined,
+    ...(card.session_metadata_headers ? { sessionMetadataHeaders: card.session_metadata_headers } : {}),
     piConfig: card.pi_config ?? undefined,
     cardId: card.id,
   };

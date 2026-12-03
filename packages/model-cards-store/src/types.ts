@@ -50,8 +50,13 @@ export interface ModelCardRow {
   provider: string;
   /** Optional override for the upstream API base URL. NULL = use provider default. */
   base_url: string | null;
-  /** Optional extra HTTP headers (used by *-compatible providers). NULL when unset. */
+  /** Optional extra HTTP headers (used by *-compatible providers), sent as
+   *  written. NULL when unset. Excludes Session metadata templates. */
   custom_headers: Record<string, string> | null;
+  /** Lower-case `x-oma-*` header → Session metadata key: headers the hosted
+   *  inference proxy fills from the calling Session (stored among the custom
+   *  headers as `{{session.metadata.<key>}}`). NULL or absent when none. */
+  session_metadata_headers?: Record<string, string> | null;
   /** Pi-native serializable model configuration. NULL uses catalog defaults. */
   pi_config: Record<string, unknown> | null;
   /** List prices; null = unpriced (session budgets inactive). */

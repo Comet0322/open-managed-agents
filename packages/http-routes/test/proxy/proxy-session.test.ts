@@ -24,6 +24,7 @@ describe("findProxySession", () => {
     const s = sources(async () => ({
       archivedAt: null,
       vaultIds: ["vlt_1"],
+      metadata: { multica_task_id: "task-1" },
       agent: {
         id: "agent", version: 2, model: { id: "card" },
         mcpServers: [{ name: "docs", type: "url", url: "https://docs.test/mcp", authorizationToken: "inline" }],
@@ -32,6 +33,7 @@ describe("findProxySession", () => {
     expect(await findProxySession(s as never, scope)).toEqual({
       kind: "managed",
       vaultIds: ["vlt_1"],
+      metadata: { multica_task_id: "task-1" },
       root: { toolSelection: { tools: [] }, id: "agent", version: 2, model: "card", mcpServers: [{ name: "docs", url: "https://docs.test/mcp", authorizationToken: "inline" }] },
       members: [],
     });
@@ -44,6 +46,7 @@ describe("findProxySession", () => {
     expect(await findProxySession(s as never, scope)).toEqual({
       kind: "legacy",
       vaultIds: [],
+      metadata: {},
       root: {
         toolSelection: { tools: [] },
         id: "agent", version: 1, model: "card",

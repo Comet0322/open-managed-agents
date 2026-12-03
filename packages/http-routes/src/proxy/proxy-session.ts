@@ -26,6 +26,7 @@ type ProxyModelRecord = string | { id: string };
 export interface ManagedProxySessionRecord {
   archivedAt: string | null;
   vaultIds: readonly string[];
+  metadata?: Readonly<Record<string, string>> | null;
   agent?: {
     id?: string;
     version?: number;
@@ -53,6 +54,7 @@ export interface ManagedProxySessionRecord {
 export interface LegacyProxySessionRecord {
   archived_at?: string | number | null;
   vault_ids?: readonly string[] | null;
+  metadata?: Readonly<Record<string, unknown>> | null;
   agent_snapshot?: {
     id?: string;
     version?: number;
@@ -107,6 +109,8 @@ export interface ProxySession {
   /** Which Vault store backs `vaultIds`: managed (v1) or legacy credentials. */
   kind: "managed" | "legacy";
   vaultIds: readonly string[];
+  /** The Session's metadata (string values), as its creator set it. */
+  metadata: Readonly<Record<string, string>>;
   root: ProxyAgent;
   /** Pinned multiagent roster members. */
   members: ProxyAgent[];
@@ -149,6 +153,7 @@ function fromManaged(record: ManagedProxySessionRecord): ProxySession {
   return {
     kind: "managed",
     vaultIds: record.vaultIds,
+    metadata: stringMetadata(record.metadata),
     root: proxyAgent(agent?.id, agent?.version, agent?.model, agent?.mcpServers, managedToolSelection(agent?.tools)),
     members: subagents?.type === "enabled"
       ? subagents.predefinedAgents
@@ -164,11 +169,18 @@ function fromLegacy(record: LegacyProxySessionRecord): ProxySession {
   return {
     kind: "legacy",
     vaultIds: record.vault_ids ?? [],
+    metadata: stringMetadata(record.metadata),
     root: proxyAgent(agent?.id, agent?.version, agent?.model, agent?.mcp_servers, agent?.tools),
     members: subagents?.type === "enabled"
       ? subagents.predefined_agents.map((member) => proxyAgent(member.id, member.version, undefined, member.mcp_servers, member.tools))
       : [],
   };
+}
+
+function stringMetadata(metadata: Readonly<Record<string, unknown>> | null | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(metadata ?? {})) if (typeof value === "string") out[key] = value;
+  return out;
 }
 
 function proxyAgent(

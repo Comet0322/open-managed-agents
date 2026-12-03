@@ -9,6 +9,7 @@ import {
   runOnce,
 } from "@open-managed-agents/db-schema";
 import { model_cards } from "@open-managed-agents/db-schema/cf-auth";
+import { splitModelCardHeaders } from "../session-metadata-headers";
 import {
   escapeLikePattern,
   fetchN,
@@ -358,6 +359,9 @@ export class SqlModelCardRepo implements ModelCardRepo {
 }
 
 function toRow(r: typeof model_cards.$inferSelect): ModelCardRow {
+  const headers = splitModelCardHeaders(
+    r.custom_headers !== null ? (JSON.parse(r.custom_headers) as Record<string, string>) : null,
+  );
   return {
     id: r.id,
     tenant_id: r.tenant_id,
@@ -365,10 +369,8 @@ function toRow(r: typeof model_cards.$inferSelect): ModelCardRow {
     model: r.model,
     provider: r.provider,
     base_url: r.base_url,
-    custom_headers:
-      r.custom_headers !== null
-        ? (JSON.parse(r.custom_headers) as Record<string, string>)
-        : null,
+    custom_headers: headers.literal,
+    session_metadata_headers: headers.fromSessionMetadata,
     pi_config:
       r.pi_config !== null
         ? (JSON.parse(r.pi_config) as Record<string, unknown>)

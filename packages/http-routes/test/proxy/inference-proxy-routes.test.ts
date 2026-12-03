@@ -46,6 +46,31 @@ const message = (headers: Record<string, string> = {}) => ({
 });
 
 describe("createInferenceProxyRoutes", () => {
+  it("sends the card's Session metadata headers, never the caller's", async () => {
+    const seen: (string | null)[] = [];
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push(new Request(input, init).headers.get("x-oma-multica-task-id"));
+      return new Response("ok");
+    }) as unknown as typeof globalThis.fetch;
+    const withMetadata = (metadata: Record<string, string>) => ({
+      ...ports(fetch, PLAIN),
+      sessions: {
+        managed: { find: async () => ({ archivedAt: null, vaultIds: [], metadata, agent: { id: "a", version: 1, model: "workspace-handle", mcpServers: [] } }) },
+        legacy: { get: async () => null },
+      },
+      modelCards: {
+        findByModelId: async () => ({ id: "card", model: "provider-wire-model", custom_headers: { "x-static": "1" },
+          session_metadata_headers: { "x-oma-multica-task-id": "multica_task_id" }, archived_at: null, ...PLAIN }),
+        getApiKey: async () => "host-only-key",
+      },
+    }) as unknown as InferenceProxyPorts;
+    const forged = message({ "x-oma-multica-task-id": "someone-elses-task" });
+    expect((await app(() => withMetadata({ multica_task_id: "task-42" })).request("/v1/oma/inference-proxy/session/v1/messages", forged)).status).toBe(200);
+    // A Session without the key sends no header at all, not the forged one.
+    expect((await app(() => withMetadata({ other: "x" })).request("/v1/oma/inference-proxy/session/v1/messages", forged)).status).toBe(200);
+    expect(seen).toEqual(["task-42", null]);
+  });
+
   it.each([true, false])("routes and rewrites the workspace handle (protocol prefix: %s)", async (protocol) => {
     const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);

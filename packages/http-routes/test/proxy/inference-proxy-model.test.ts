@@ -66,6 +66,17 @@ describe("resolveSessionModelUpstream", () => {
     }
   });
 
+  it("fills the card's metadata headers from the Session, leaving out what it lacks", async () => {
+    const p = ports({
+      managed: { ...managed("handle"), metadata: { multica_task_id: "task-42", bad: "a\r\nb" } },
+      find: async () => card({ session_metadata_headers: { "x-oma-multica-task-id": "multica_task_id", "x-oma-bad": "bad", "x-oma-missing": "nope" } }),
+    });
+    expect((await resolveSessionModelUpstream(p as never, scope))?.customHeaders).toEqual({ "x-extra": "1", "x-oma-multica-task-id": "task-42" });
+    const legacySession = ports({ legacy: { ...legacy("handle"), metadata: { multica_task_id: "task-7", n: 3 } },
+      find: async () => card({ custom_headers: null, session_metadata_headers: { "x-oma-multica-task-id": "multica_task_id" } }) });
+    expect((await resolveSessionModelUpstream(legacySession as never, scope))?.customHeaders).toEqual({ "x-oma-multica-task-id": "task-7" });
+  });
+
   it("refuses and logs when the card store fails", async () => {
     const p = ports({ managed: managed("handle"), find: async () => { throw new Error("d1 unavailable"); } });
     expect(await resolveSessionModelUpstream(p as never, scope)).toBeNull();
