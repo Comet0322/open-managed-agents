@@ -6,10 +6,12 @@ import type { CommandExecution, Sandbox as SdkSandbox, Volume } from "@alibaba-g
 import type {
   SandboxCheckpointHandle, SandboxCheckpointKind, SandboxDuplexProcessPort, SandboxDuplexProcessSpec,
   SandboxFactory, SandboxFactoryEnv, SandboxPort, SandboxProviderPort,
+  SandboxManagedProcessHandle, SandboxManagedProcessPort, SandboxManagedProcessSpec,
   SandboxRuntimeHandle, SandboxRuntimePort, SandboxRuntimeStatus,
 } from "@open-managed-agents/sandbox";
 import { DEFAULT_WORKSPACE_ROOT, PLATFORM_ROOT, workspaceRootFromProbe } from "@open-managed-agents/sandbox";
 import { spawnBridge, type CheckpointableDuplexProcess } from "./stdio-bridge";
+import { checkedLauncherPath, ManagedLauncher, type OpenSandboxManagedIdentity, type OpenSandboxManagedLocator } from "./managed";
 
 export interface OpenSandboxOptions {
   domain: string;
@@ -27,6 +29,9 @@ export interface OpenSandboxOptions {
   /** What a pause retains on the declared backend; memory only when the operator declares it. */
   suspendKind: "filesystem" | "memory";
   volumes: Volume[];
+  /** Trusted launcher baked into the image (template/managed-launcher.mjs);
+   * enables native management launch for Environment Work. */
+  managedLauncher?: string;
 }
 
 /** Backends whose pause retains memory and processes (Docker freeze; Fast Sandbox vmstate per docs). */
@@ -151,6 +156,7 @@ export function optionsFromEnvironment(env: SandboxFactoryEnv): OpenSandboxOptio
     snapshotPollMs: positive(env.OPENSANDBOX_SNAPSHOT_POLL_MS, 1_000, "OPENSANDBOX_SNAPSHOT_POLL_MS"),
     suspendKind,
     volumes,
+    managedLauncher: checkedLauncherPath(env.OPENSANDBOX_MANAGED_LAUNCHER),
   };
 }
 
@@ -181,11 +187,12 @@ function configuration(sdk: Awaited<ReturnType<typeof loadSdk>>, options: OpenSa
   });
 }
 
-export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDuplexProcessPort {
+export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDuplexProcessPort, SandboxManagedProcessPort {
   private env: Record<string, string> = {};
   private secrets: Array<{ prefix: string; values: Record<string, string> }> = [];
   private readonly activeDuplexProcesses = new Set<CheckpointableDuplexProcess>();
   private destroyed = false;
+  private readonly managed: ManagedLauncher;
   readonly id: string;
 
   constructor(
@@ -195,6 +202,28 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
     readonly workspaceRoot: string = DEFAULT_WORKSPACE_ROOT,
   ) {
     this.id = client.id;
+    this.managed = new ManagedLauncher({
+      id: this.id,
+      workspaceRoot: this.workspaceRoot,
+      managedClient: () => this.client,
+      writePrivateFiles: (dir, files) => this.writePrivateFiles(dir, files),
+      removeDirectory: dir => this.removeDirectory(dir),
+    }, options.managedLauncher);
+  }
+
+  /** Native management launch (Environment Work's runner) through the
+   * image's trusted launcher. The spec's env replaces every inherited value. */
+  async startManagedProcess(spec: SandboxManagedProcessSpec, identity?: OpenSandboxManagedIdentity): Promise<SandboxManagedProcessHandle> {
+    if (this.destroyed) throw new Error("OpenSandbox has been destroyed");
+    return this.managed.start(spec, identity);
+  }
+  async inspectManagedProcessSlot(): Promise<OpenSandboxManagedLocator> {
+    if (this.destroyed) throw new Error("OpenSandbox has been destroyed");
+    return this.managed.inspect();
+  }
+  async restoreManagedProcess(locator: OpenSandboxManagedLocator): Promise<SandboxManagedProcessHandle> {
+    if (this.destroyed) throw new Error("OpenSandbox has been destroyed");
+    return this.managed.restore(locator);
   }
 
   private async call<T>(operation: () => Promise<T>): Promise<T> {
@@ -395,6 +424,7 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
   }
   async destroy(): Promise<void> {
     if (this.destroyed) return;
+    this.managed.close();
     try { await this.client.kill(); }
     catch (error) { if (statusCode(error) !== 404) throw providerError("request", error); }
     await this.client.close();

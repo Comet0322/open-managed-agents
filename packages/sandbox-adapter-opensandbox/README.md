@@ -49,6 +49,7 @@ SANDBOX_IMAGE=node:22-slim
 | `OPENSANDBOX_CPU` | `1` | OpenSandbox `resourceLimits.cpu` quantity for container sandboxes. Fast Sandbox uses its template and pool profile. |
 | `OPENSANDBOX_MEMORY` | `1Gi` | OpenSandbox `resourceLimits.memory` quantity for container sandboxes. Fast Sandbox uses its template and pool profile. |
 | `SANDBOX_IMAGE` | `node:22-slim` | Prebuilt container image. Must provide Node.js, `sh`, `tail`, and any selected harness/runtime executables. |
+| `OPENSANDBOX_MANAGED_LAUNCHER` | unset | Absolute path of the trusted management launcher baked into `SANDBOX_IMAGE` (below). Unset, `startManagedProcess` is refused. |
 
 The domain/key names follow Harbor. Configure the address with
 `OPENSANDBOX_DOMAIN=host[:port]`; the SDK constructs its lifecycle API URL.
@@ -159,9 +160,67 @@ workspace: {
 Select an image containing the OpenMA runtime. The default Node image supports
 basic sandbox tools; it does not preinstall an OpenMA worker.
 
-Native background process handles and credential-vault/egress enforcement are
-not advertised. OpenSandbox Credential Vault policies require a separate,
-explicit mapping to OpenMA's credential egress port.
+Credential-vault/egress enforcement is not advertised. OpenSandbox Credential
+Vault policies require a separate, explicit mapping to OpenMA's credential
+egress port.
+
+### Native management launch
+
+Environment Work (`acp-sandbox`) launches its runner through
+`SandboxManagedProcessPort.startManagedProcess`, and reconnects with
+`inspectManagedProcessSlot` / `restoreManagedProcess`. OpenSandbox has no
+launch primitive that replaces a process's environment, so the image carries
+one: [`template/managed-launcher.mjs`](template/managed-launcher.mjs), the
+counterpart of the E2B template's `launcher.py`, with the same contract.
+
+```dockerfile
+FROM node:22-slim
+COPY --chown=0:0 --chmod=0755 managed-launcher.mjs /opt/oma-managed/launcher.mjs
+```
+
+```sh
+OPENSANDBOX_MANAGED_LAUNCHER=/opt/oma-managed/launcher.mjs
+```
+
+The adapter calls the launcher through execd with the official SDK. Each
+request is written as an owner-only file (mode 0600) that the launcher reads
+and removes, so the runner's Work credential never appears on a command line
+or in execd's command environment. The launcher:
+
+- refuses to run unless it is itself a regular, root-owned file that no one
+  else can write, and refuses a command that is not one;
+- starts the command without a shell, with exactly the replacement
+  environment (session variables from `setEnvVars` never reach it), in its own
+  process group, under a detached supervisor that records its exit;
+- keeps one management slot per sandbox. A second start while the process
+  runs is rejected with `management worker busy`, which Environment Work
+  recovers from;
+- names every process by id and a per-container epoch, binds the Work
+  identity, and binds the holder (SHA-256 of `OPENMA_SANDBOX_TOKEN`'s random
+  part) with the sandbox id. Discovery returns that locator; restore and every
+  later status or kill must present it exactly;
+- signals the whole process group, so descendants go too; `SIGTERM` is
+  followed by `SIGKILL` after 100 ms. A process counts as running only with
+  its recorded start time, so a reused pid is never signalled, and the slot
+  stays busy while anything is left in the group;
+- keeps its state in one file, changed under a lock, in a directory and
+  files owned by its own user and private to it (anything else is refused,
+  symlinks included). The epoch is tied to the container, so a sandbox
+  restored from a snapshot forgets the old processes. A credential handoff
+  no supervisor took is removed.
+
+An outcome that cannot be known (a transport failure, no reply) closes the
+launcher for that adapter object: recover only through the exact locator.
+
+Like the E2B launcher this proves launch integrity, not secrecy: code in the
+sandbox runs as the same user, and can read and rewrite the launcher's state
+(`OMA_MANAGED_STATE_DIR`, default `/tmp/oma-managed-state`). The root-owned
+checks mean something only when sandbox commands run as a non-root user. On
+OpenSandbox's Docker runtime with a root image, a file the agent writes is
+root-owned too. Provider isolation remains the boundary.
+
+The image also needs the runner that `OPENMA_WORK_RUNNER_COMMAND` names,
+root-owned, and Node.js for the launcher.
 
 Run the default tests without an OpenSandbox server:
 
@@ -180,6 +239,15 @@ variables above and run:
 
 ```sh
 pnpm --filter @open-managed-agents/sandbox-adapter-opensandbox test:certification
+```
+
+With `SANDBOX_IMAGE` carrying the launcher and `OPENSANDBOX_MANAGED_LAUNCHER`
+set, the live management check starts a process with a replacement
+environment, then checks the busy rejection, discovery, restore by locator,
+group kill and the refusal of a sandbox-written command (non-root sandboxes):
+
+```sh
+pnpm --filter @open-managed-agents/sandbox-adapter-opensandbox test:certification:managed
 ```
 
 The live checks create temporary remote sandboxes and one snapshot, and delete
