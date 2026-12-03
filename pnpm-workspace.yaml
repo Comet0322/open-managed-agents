@@ -55,3 +55,8 @@ overrides:
   mysql2: 3.24.6
   # Keep third-party Matter consumers on the same published common contract.
   "@openma/common": 0.14.0
+
+# OMA fork: an ACP child that exits early raised an unhandled EPIPE on its
+# stdin and took the Work runner down with it (fork issue e).
+patchedDependencies:
+  '@openma/common@0.14.0': patches/@openma__common@0.14.0.patch
