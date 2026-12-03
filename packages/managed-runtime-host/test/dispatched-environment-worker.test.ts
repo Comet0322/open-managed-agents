@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   createDispatchedManagedEnvironmentWorker,
+  WorkDispatchRejectedError,
   type ManagedEnvironmentWorkDispatchPort,
 } from "../src/index";
 
@@ -300,6 +301,44 @@ describe("provider-dispatched Managed Environment Worker", () => {
     expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
       apiBaseUrl: "https://sandbox-api.example.test",
     }));
+  });
+
+  it("stops a Work that can never be dispatched and drains the rest of the queue", async () => {
+    const stale = { ...queuedWork, id: "stale", data: { type: "session", id: "session_stale" } } as BetaSelfHostedWork;
+    const queued = [stale, queuedWork];
+    const { client, stop } = fakeClient({ poll: async () => queued.shift() ?? null });
+    const errors: unknown[] = [];
+    const dispatched: string[] = [];
+    const worker = createDispatchedManagedEnvironmentWorker({
+      client, environmentId: "env_01", environmentKey: "key", workspaceId: "workspace_01",
+      onError: async error => { errors.push(error); },
+      dispatch: {
+        descriptor: () => ({ provider: "node", version: "1", strategy: "poll_unacked_then_dispatch" }),
+        async dispatch({ work }) {
+          if (work.id === "stale") throw new WorkDispatchRejectedError("gateway_origin_changed");
+          dispatched.push(work.id);
+        },
+      },
+    });
+    await worker.drain();
+    expect(stop).toHaveBeenCalledWith("stale", { environment_id: "env_01", force: true }, { signal: expect.any(AbortSignal) });
+    expect(dispatched).toEqual(["work_01"]);
+    expect(errors).toEqual([expect.objectContaining({ reason: "gateway_origin_changed" })]);
+  });
+
+  it("recognises a rejection thrown by another copy of the package, but not a lookalike", async () => {
+    const lookalike = Object.assign(new Error("Work delivery rejected"), { name: "WorkDispatchRejectedError" });
+    const copy = Object.assign(new Error("Work delivery rejected: x"), { name: "WorkDispatchRejectedError", permanent: true, reason: "x" });
+    for (const [thrown, stopped] of [[copy, true], [lookalike, false]] as const) {
+      const queued = [queuedWork];
+      const { client, stop } = fakeClient({ poll: async () => queued.shift() ?? null });
+      const worker = createDispatchedManagedEnvironmentWorker({
+        client, environmentId: "env_01", environmentKey: "key", workspaceId: "workspace_01",
+        dispatch: { descriptor: () => ({ provider: "node", version: "1", strategy: "poll_unacked_then_dispatch" }), async dispatch() { throw thrown; } },
+      });
+      await worker.drain();
+      expect(stop.mock.calls.length > 0).toBe(stopped);
+    }
   });
 
   it("reuses one active drain and performs a requested rerun", async () => {

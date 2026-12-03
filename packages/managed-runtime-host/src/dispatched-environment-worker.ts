@@ -119,6 +119,24 @@ function eventIdentity(value: unknown): { eventId: string; type: string; workspa
   return { eventId: value.id, type, workspaceId };
 }
 
+/** A dispatch failure that no retry can cure: this deployment can never run
+ * this Work (its credential was sealed for another gateway origin, or its
+ * Session is gone). The drain stops the Work and goes on with the queue;
+ * any other failure leaves the reservation to time out, as before. */
+export class WorkDispatchRejectedError extends Error {
+  readonly permanent = true;
+  constructor(readonly reason: string, message = `Work delivery rejected: ${reason}`) {
+    super(message);
+    this.name = "WorkDispatchRejectedError";
+  }
+}
+
+/** Matched by shape as well, across package copies. */
+export function isWorkDispatchRejected(error: unknown): error is WorkDispatchRejectedError {
+  return error instanceof WorkDispatchRejectedError
+    || (error instanceof Error && error.name === "WorkDispatchRejectedError" && (error as { permanent?: unknown }).permanent === true);
+}
+
 function isAbort(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted || (error instanceof DOMException && error.name === "AbortError");
 }
@@ -196,6 +214,18 @@ export function createDispatchedManagedEnvironmentWorker(
         });
       } catch (error) {
         if (isAbort(error, signal)) throw error;
+        if (isWorkDispatchRejected(error)) {
+          // Never runnable here: stopping it is the only way it leaves the
+          // front of the queue, where it would stall every later drain.
+          logError({ ...context, op: "work.dispatch.rejected", work_id: work.id, session_id: work.data.id, reason: error.reason }, "Work stopped: it can never be dispatched by this deployment");
+          await reportError(error);
+          await runnerClient.beta.environments.work.stop(
+            work.id,
+            { environment_id: work.environment_id, force: true },
+            { signal },
+          );
+          continue;
+        }
         // Do not ACK or stop. The server-side reservation timeout is the
         // authority that makes this Work available to a replacement.
         logError({ ...context, op: "work.drain.stopped", work_id: work.id, session_id: work.data.id, reason: "dispatch_failed", remaining_queue_not_polled: true }, "Drain stopped after failed dispatch; reservation remains unacknowledged");
