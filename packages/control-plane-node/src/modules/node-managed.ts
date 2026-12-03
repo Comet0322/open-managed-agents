@@ -689,7 +689,7 @@ export async function createManagedNodeRuntime(
     filesBlob,
     outputs: sessionOutputs,
   });
-  const managedSessionLifecycle = new EnvironmentAwareSessionLifecycleRouter({
+  const routedSessionLifecycle = new EnvironmentAwareSessionLifecycleRouter({
     environments: nodeManagedEnvironments,
     runtime: sessionSandboxes.warmingLifecycle(managedSessionRuntime, (session) => resolveSessionSandboxMode(session, openAIAgentsSecrets)),
     selfHostedWork: {
@@ -707,6 +707,20 @@ export async function createManagedNodeRuntime(
         join(config.paths.sandboxWorkdir, sessionId),
         { recursive: true, force: true },
       );
+    },
+  });
+  // A Session that ends (archived or deleted) releases its sandbox whatever
+  // its placement. The router stops Environment Work without reaching the
+  // runtime (whose wrapper releases session-execution sandboxes), so an
+  // acp-sandbox Session would keep its pod; releasing twice is harmless.
+  const managedSessionLifecycle: typeof routedSessionLifecycle = Object.assign(Object.create(routedSessionLifecycle), {
+    sessionStarted: (input: Parameters<typeof routedSessionLifecycle.sessionStarted>[0]) => routedSessionLifecycle.sessionStarted(input),
+    sessionStopped: async (input: Parameters<typeof routedSessionLifecycle.sessionStopped>[0]) => {
+      await routedSessionLifecycle.sessionStopped(input);
+      if (await resolveSessionSandboxMode(input.session, openAIAgentsSecrets) === "none") return;
+      const context = { workspaceId: input.workspaceId, session: input.session, environment: { id: input.session.environmentId } as Parameters<typeof sessionSandboxes.releaseSession>[0]["environment"] };
+      await sessionSandboxes.releaseSession(context).catch((error: unknown) =>
+        logger.warn({ op: "node.session.sandbox_release_failed", session_id: input.sessionId, error: error instanceof Error ? error.message : String(error) }, "Session sandbox release failed"));
     },
   });
   const managedResourceCipher = secrets === null
