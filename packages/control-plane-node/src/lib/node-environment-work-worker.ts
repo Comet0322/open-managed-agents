@@ -24,6 +24,17 @@ import type { createNodeManagedAcpCapabilities } from "./node-managed-acp-capabi
  * stops on failure), and must stay below the 90s Work heartbeat TTL. */
 export const WORK_RESERVATION_RECLAIM_MS = 60_000;
 const WORK_HEARTBEAT_TTL_MS = 90_000;
+/** Whether two gateway base URLs name the same origin and path, spelled
+ * alike or not (case, default port, trailing slash); undefined when either
+ * does not parse. */
+export function sameGatewayOrigin(a: string, b: string): boolean | undefined {
+  try {
+    const [x, y] = [new URL(a), new URL(b)];
+    const path = (u: URL) => u.pathname.replace(/\/+$/u, "");
+    return x.origin === y.origin && path(x) === path(y);
+  } catch { return undefined; }
+}
+
 function reservationReclaimMs(value: string | undefined): number {
   if (value === undefined || value.trim() === "") return WORK_RESERVATION_RECLAIM_MS;
   const ms = Number(value);
@@ -204,8 +215,11 @@ export function createNodeEnvironmentWorkWorker(input: {
                 const stored = await input.work.find(delivery);
                 if (!capability || !stored?.claim || stored.work.environmentId !== scope.environmentId || stored.secret.sessionsToken !== capability.sessionsToken) throw new Error("Work delivery rejected");
                 // A Work secret sealed for another origin (PUBLIC_BASE_URL changed
-                // since it was queued) can never be dispatched by this host.
-                if (capability.gatewayBaseUrl !== origin) throw new WorkDispatchRejectedError("gateway_origin_changed");
+                // since it was queued, or this replica is not yet rolled) cannot
+                // be dispatched by this host; one with that origin may.
+                const sameOrigin = sameGatewayOrigin(capability.gatewayBaseUrl, origin);
+                if (sameOrigin === undefined) throw new Error("Work delivery rejected");
+                if (!sameOrigin) throw new WorkDispatchRejectedError("gateway_origin_changed");
                 const generation = stored.claim.generation;
                 dispatchSpan.setAttribute("execution.generation", generation);
                 const observed = <T>(operation: string, run: () => Promise<T>) => traceSandboxOperation(input.tracer, `work.dispatch.${operation}`, {
@@ -236,7 +250,7 @@ export function createNodeEnvironmentWorkWorker(input: {
                 const pinnedEnvironment = await environments.find(scope);
                 if (!await current()) throw new Error("Work Session unavailable");
                 // Gone for good: an archived or missing Session or Environment.
-                if (!session || session.archivedAt !== null || session.environmentId !== scope.environmentId || !pinnedEnvironment || pinnedEnvironment.archivedAt !== null) throw new WorkDispatchRejectedError("session_unavailable", "Work Session unavailable");
+                if (!session || session.archivedAt !== null || session.environmentId !== scope.environmentId || !pinnedEnvironment || pinnedEnvironment.archivedAt !== null) throw new WorkDispatchRejectedError("session_unavailable", { stop: true, message: "Work Session unavailable" });
                 const selection = sessionExecutionPlacement(pinnedEnvironment, session);
                 if (selection.authority !== "environment_work" || selection.harnessPlacement !== "in_sandbox") throw new Error("Work placement rejected");
                 const slot = JSON.stringify([scope.workspaceId, delivery.sessionId]);

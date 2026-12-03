@@ -549,7 +549,8 @@ export const sandboxProvider: SandboxProviderPort<OpenSandbox> = {
       if (statusCode(error) === 404) return "gone";
       throw providerError("connect", error);
     } finally { await manager.close(); }
-    if (["terminated", "deleted"].includes(state)) return "gone";
+    // A failed sandbox is as gone as a deleted one: nothing to attach to.
+    if (["terminated", "deleted", "failed"].includes(state)) return "gone";
     // Never resumed or renewed here: only a running sandbox is attached.
     if (state !== "running") throw new Error(`OpenSandbox runtime is ${state}; cannot attach read-only`);
     let client: SdkSandbox | undefined;

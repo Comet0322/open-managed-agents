@@ -119,15 +119,19 @@ function eventIdentity(value: unknown): { eventId: string; type: string; workspa
   return { eventId: value.id, type, workspaceId };
 }
 
-/** A dispatch failure that no retry can cure: this deployment can never run
- * this Work (its credential was sealed for another gateway origin, or its
- * Session is gone). The drain stops the Work and goes on with the queue;
- * any other failure leaves the reservation to time out, as before. */
+/** A dispatch failure that retrying here cannot cure. The drain goes on
+ * with the queue instead of stopping at it. With `stop`, no host can ever run
+ * the Work (its Session is gone) and the drain stops it; without, only this
+ * host cannot (its credential was sealed for another gateway origin, as in a
+ * rolling PUBLIC_BASE_URL change) and the reservation is left to time out
+ * for a host that can. Any other failure ends the drain, as before. */
 export class WorkDispatchRejectedError extends Error {
   readonly permanent = true;
-  constructor(readonly reason: string, message = `Work delivery rejected: ${reason}`) {
-    super(message);
+  readonly stop: boolean;
+  constructor(readonly reason: string, options: { stop?: boolean; message?: string } = {}) {
+    super(options.message ?? `Work delivery rejected: ${reason}`);
     this.name = "WorkDispatchRejectedError";
+    this.stop = options.stop === true;
   }
 }
 
@@ -215,15 +219,25 @@ export function createDispatchedManagedEnvironmentWorker(
       } catch (error) {
         if (isAbort(error, signal)) throw error;
         if (isWorkDispatchRejected(error)) {
-          // Never runnable here: stopping it is the only way it leaves the
-          // front of the queue, where it would stall every later drain.
-          logError({ ...context, op: "work.dispatch.rejected", work_id: work.id, session_id: work.data.id, reason: error.reason }, "Work stopped: it can never be dispatched by this deployment");
-          await reportError(error);
-          await runnerClient.beta.environments.work.stop(
-            work.id,
-            { environment_id: work.environment_id, force: true },
-            { signal },
-          );
+          // Not runnable here: go on with the queue rather than stall every
+          // later drain behind it.
+          const stopping = (error as { stop?: unknown }).stop === true;
+          logError({ ...context, op: "work.dispatch.rejected", work_id: work.id, session_id: work.data.id, reason: error.reason, stopped: stopping },
+            stopping ? "Work stopped: no host can dispatch it" : "Work skipped: this host cannot dispatch it");
+          try {
+            await reportError(error);
+            if (stopping) {
+              await runnerClient.beta.environments.work.stop(
+                work.id,
+                { environment_id: work.environment_id, force: true },
+                { signal },
+              );
+            }
+          } catch (stopError) {
+            if (isAbort(stopError, signal)) throw stopError;
+            await reportError(stopError).catch(() => undefined);
+            return "dispatch_failed";
+          }
           continue;
         }
         // Do not ACK or stop. The server-side reservation timeout is the

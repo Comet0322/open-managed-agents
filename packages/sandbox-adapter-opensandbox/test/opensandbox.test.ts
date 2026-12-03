@@ -206,6 +206,8 @@ describe("OpenSandbox official SDK adapter", () => {
     expect(server.calls.some(call => call.url.pathname.endsWith("/resume"))).toBe(false);
     server.state = "Terminated";
     expect(await sandboxProvider.connectReadonly!(handle, env)).toBe("gone");
+    server.state = "Failed";
+    expect(await sandboxProvider.connectReadonly!(handle, env)).toBe("gone");
     server.override = call => call.method === "GET" && call.url.pathname.endsWith("/sb-1")
       ? Response.json({ code: "NOT_FOUND", message: "gone" }, { status: 404 }) : undefined;
     expect(await sandboxProvider.connectReadonly!(handle, env)).toBe("gone");

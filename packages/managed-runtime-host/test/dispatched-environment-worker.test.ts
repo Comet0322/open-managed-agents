@@ -303,9 +303,10 @@ describe("provider-dispatched Managed Environment Worker", () => {
     }));
   });
 
-  it("stops a Work that can never be dispatched and drains the rest of the queue", async () => {
+  it("goes on with the queue past a Work this host cannot dispatch, stopping only one no host can", async () => {
     const stale = { ...queuedWork, id: "stale", data: { type: "session", id: "session_stale" } } as BetaSelfHostedWork;
-    const queued = [stale, queuedWork];
+    const gone = { ...queuedWork, id: "gone", data: { type: "session", id: "session_gone" } } as BetaSelfHostedWork;
+    const queued = [stale, gone, queuedWork];
     const { client, stop } = fakeClient({ poll: async () => queued.shift() ?? null });
     const errors: unknown[] = [];
     const dispatched: string[] = [];
@@ -315,20 +316,44 @@ describe("provider-dispatched Managed Environment Worker", () => {
       dispatch: {
         descriptor: () => ({ provider: "node", version: "1", strategy: "poll_unacked_then_dispatch" }),
         async dispatch({ work }) {
+          // Another origin: a host with that origin may run it, so no stop.
           if (work.id === "stale") throw new WorkDispatchRejectedError("gateway_origin_changed");
+          if (work.id === "gone") throw new WorkDispatchRejectedError("session_unavailable", { stop: true });
           dispatched.push(work.id);
         },
       },
     });
     await worker.drain();
-    expect(stop).toHaveBeenCalledWith("stale", { environment_id: "env_01", force: true }, { signal: expect.any(AbortSignal) });
+    expect(stop.mock.calls.map(call => call[0])).toEqual(["gone"]);
+    expect(stop).toHaveBeenCalledWith("gone", { environment_id: "env_01", force: true }, { signal: expect.any(AbortSignal) });
     expect(dispatched).toEqual(["work_01"]);
-    expect(errors).toEqual([expect.objectContaining({ reason: "gateway_origin_changed" })]);
+    expect(errors).toEqual([expect.objectContaining({ reason: "gateway_origin_changed" }), expect.objectContaining({ reason: "session_unavailable" })]);
+  });
+
+  it("ends the drain, instead of escaping, when stopping a rejected Work fails", async () => {
+    const queued = [queuedWork, { ...queuedWork, id: "next" } as BetaSelfHostedWork];
+    const { client } = fakeClient({ poll: async () => queued.shift() ?? null, stop: async () => { throw new Error("stop unavailable"); } });
+    const errors: unknown[] = [];
+    const dispatched: string[] = [];
+    const worker = createDispatchedManagedEnvironmentWorker({
+      client, environmentId: "env_01", environmentKey: "key", workspaceId: "workspace_01",
+      onError: async error => { errors.push(error); },
+      dispatch: {
+        descriptor: () => ({ provider: "node", version: "1", strategy: "poll_unacked_then_dispatch" }),
+        async dispatch({ work }) {
+          if (work.id === queuedWork.id) throw new WorkDispatchRejectedError("session_unavailable", { stop: true });
+          dispatched.push(work.id);
+        },
+      },
+    });
+    await expect(worker.drain()).resolves.toBeUndefined();
+    expect(dispatched).toEqual([]);
+    expect(errors).toEqual([expect.objectContaining({ reason: "session_unavailable" }), expect.objectContaining({ message: "stop unavailable" })]);
   });
 
   it("recognises a rejection thrown by another copy of the package, but not a lookalike", async () => {
     const lookalike = Object.assign(new Error("Work delivery rejected"), { name: "WorkDispatchRejectedError" });
-    const copy = Object.assign(new Error("Work delivery rejected: x"), { name: "WorkDispatchRejectedError", permanent: true, reason: "x" });
+    const copy = Object.assign(new Error("Work delivery rejected: x"), { name: "WorkDispatchRejectedError", permanent: true, stop: true, reason: "x" });
     for (const [thrown, stopped] of [[copy, true], [lookalike, false]] as const) {
       const queued = [queuedWork];
       const { client, stop } = fakeClient({ poll: async () => queued.shift() ?? null });
