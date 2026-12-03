@@ -21,9 +21,14 @@ export async function prepareEnvironmentAcp(input: {
   assertCurrent?(): Promise<void>;
 }): Promise<PreparedEnvironmentAcp | null> {
   const registry = input.agent?.registry ? resolvePinnedAcpRegistryAgent(input.agent.registry) : undefined;
-  const preparation = registry ? prepareAcpSandboxAgent({ sessionId: input.sessionId, agent: input.agent! }) : undefined;
   const inventory = parseInstalledHarnesses(input.installedHarnesses);
-  let selected: InstalledAcpHarness | undefined;
+  // A registry pin the image already carries (same id and pinned version in
+  // OPENMA_ACP_HARNESSES) launches the installed harness: no npm install,
+  // which a sandbox without registry egress could not do anyway.
+  // (parseInstalledHarnesses refuses a duplicate id@version, so at most one.)
+  const preinstalled = registry ? inventory?.filter(entry => entry.id === registry.id && entry.version === registry.version) ?? [] : [];
+  const preparation = registry && preinstalled.length === 0 ? prepareAcpSandboxAgent({ sessionId: input.sessionId, agent: input.agent! }) : undefined;
+  let selected: InstalledAcpHarness | undefined = preinstalled[0];
   if (input.agent && !registry) {
     const matches = inventory?.filter(entry => (input.agent!.id === undefined || entry.id === input.agent!.id) && entry.command === input.agent!.command
       && JSON.stringify(entry.args ?? []) === JSON.stringify(input.agent!.args ?? [])) ?? [];
