@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { WorkFinalizationApplication } from "../src/work-finalization/application";
 import type {
   WorkFinalizationPersistencePort,
@@ -56,5 +56,34 @@ describe("WorkFinalizationApplication", () => {
       terminalEventId: terminal.eventId,
     })).resolves.toMatchObject({ type: "published" });
     expect(hostSawCurrent).toBe(true);
+  });
+
+  it("logs why a checkpoint or publish failed instead of swallowing it", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let terminalNow: WorkTerminalReceipt | null = null;
+    const persistence: WorkFinalizationPersistencePort = {
+      async inspect(): Promise<WorkTurnState> { return { type: "current", revision: 3, consumed: true, terminal: terminalNow }; },
+      async commit() { throw new Error("not committed here"); },
+    };
+    const app = new WorkFinalizationApplication({
+      persistence,
+      host: {
+        async prepare() { throw new Error("Trusted Work process reconnect unsupported by provider"); },
+        async publish() { throw new TypeError("x".repeat(900)); },
+      },
+    });
+    try {
+      await expect(app.checkpoint({ claim, turnId: "turn", revision: 3 })).resolves.toEqual({ type: "failed", phase: "finalization" });
+      terminalNow = terminal;
+      await expect(app.publish({ claim, turnId: "turn", revision: 3, terminalEventId: terminal.eventId }))
+        .resolves.toMatchObject({ type: "failed", phase: "finalization" });
+      const logged = warn.mock.calls.map(([line]) => JSON.parse(String(line)));
+      expect(logged[0]).toEqual({ op: "work.finalization.checkpoint_failed", session_id: "session", work_id: "work", generation: 1,
+        turn_id: "turn", revision: 3, error_name: "Error", error_message: "Trusted Work process reconnect unsupported by provider" });
+      expect(logged[1]).toMatchObject({ op: "work.finalization.publish_failed", error_name: "TypeError" });
+      expect(logged[1].error_message).toHaveLength(500);
+      // The holder is a claim secret: never logged.
+      expect(JSON.stringify(logged)).not.toContain("holder");
+    } finally { warn.mockRestore(); }
   });
 });

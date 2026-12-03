@@ -10,6 +10,17 @@ export type WorkFinalizationResult = WorkFinalizationRejection
   | {type:"unavailable";phase:"finalization"}
   | {type:"failed";phase:"run"|"finalization";terminal?:WorkTerminalReceipt};
 const rejected = (reason:string):WorkFinalizationRejection => ({type:"rejected",reason});
+/** A host failure is answered as failed/unavailable without its detail;
+ * the detail is logged here, or nothing would say why a checkpoint or
+ * publish failed. Error text is bounded; host errors carry no secrets. */
+function logHostFailure(op:string,input:WorkTurnRevision,error:unknown):void {
+  const e=error as {name?:unknown;message?:unknown}|undefined;
+  console.warn(JSON.stringify({op:`work.finalization.${op}_failed`,session_id:input.claim.sessionId,work_id:input.claim.workId,
+    generation:input.claim.generation,turn_id:input.turnId,revision:input.revision,
+    error_name:typeof e?.name==="string"?e.name:typeof error,
+    error_message:typeof e?.message==="string"?e.message.slice(0,500):String(error).slice(0,500)}));
+}
+
 function terminalResult(state:Extract<WorkTurnState,{type:"current"}>):WorkFinalizationResult {
   const terminal=state.terminal!;
   return {type:terminal.stopReason.type === "requires_action" || terminal.stopReason.type === "budget_reached" ? "parked" : "committed", revision:state.revision,terminal};
@@ -58,7 +69,8 @@ export class WorkFinalizationApplication {
       }
       return result.type==="prepared" ? {type:"prepared",turnId:input.turnId,revision:after.revision}
         : {type:"unavailable",phase:"finalization"};
-    } catch {
+    } catch(error) {
+      logHostFailure("checkpoint",input,error);
       if(!await scope.isCurrent())return rejected("authority_changed");
       return {type:"failed",phase:"finalization"};
     }
@@ -73,7 +85,8 @@ export class WorkFinalizationApplication {
     try {
       const prepared=await this.dependencies.host.prepare(this.scope(input));
       if(prepared.type!=="prepared")return {type:"unavailable",phase:"finalization"};
-    } catch {
+    } catch(error) {
+      logHostFailure("finalize",input,error);
       const failed=await this.fail({...input,phase:"finalization"});
       return failed.type==="committed" ? {type:"failed",phase:"finalization",terminal:failed.terminal} : failed;
     }
@@ -110,7 +123,8 @@ export class WorkFinalizationApplication {
       if(!await scope.isCurrent())return rejected("authority_changed");
       return result.type==="published" ? {type:"published",revision:state.revision,terminal:state.terminal}
         : {type:"unavailable",phase:"finalization"};
-    } catch {
+    } catch(error) {
+      logHostFailure("publish",input,error);
       if(!await scope.isCurrent())return rejected("authority_changed");
       return {type:"failed",phase:"finalization",terminal:state.terminal};
     }
