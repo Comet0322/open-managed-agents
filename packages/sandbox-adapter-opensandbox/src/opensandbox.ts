@@ -208,6 +208,7 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
       managedClient: () => this.client,
       writePrivateFiles: (dir, files) => this.writePrivateFiles(dir, files),
       removeDirectory: dir => this.removeDirectory(dir),
+      gone: async () => await this.status() === "stopped",
     }, options.managedLauncher);
   }
 

@@ -119,6 +119,24 @@ describe("OpenSandbox native management launch", () => {
     expect(() => optionsFromEnvironment({ ...env, OPENSANDBOX_MANAGED_LAUNCHER: "/opt/x'; rm -rf /" })).toThrow("absolute");
   });
 
+  it("reads a status or kill on a sandbox the provider reports gone as exited, not unknown", async () => {
+    const { server } = launcherServer({
+      ready: () => reply({ ok: true, version: "oma-opensandbox-managed-v1" }),
+      start: () => reply({ ok: true, id: "slot-1", epoch: "ep", pid: 42 }),
+      status: () => new Response("gone", { status: 404 }),
+      kill: () => new Response("gone", { status: 404 }),
+    });
+    const sandbox = await create();
+    const handle = await sandbox.startManagedProcess({ command: "/usr/local/bin/oma-runner", env: {} }, identity);
+    // Still running: a failed request is an unknown outcome, never "exited".
+    await expect(handle.getStatus()).rejects.toThrow();
+    // The sandbox expired: the provider answers 404 for it.
+    server.override = (call: { url: URL; method: string }) => call.method === "GET" && call.url.pathname.endsWith("/sb-1")
+      ? Response.json({ code: "NOT_FOUND" }, { status: 404 }) : undefined;
+    expect(await handle.getStatus()).toBe("exited");
+    await expect(handle.kill("SIGKILL")).resolves.toBeUndefined();
+  });
+
   it("inspects the slot and restores only the exact, holder-bound process", async () => {
     const holderHash = "a".repeat(64);
     const statuses: Record<string, unknown>[] = [];

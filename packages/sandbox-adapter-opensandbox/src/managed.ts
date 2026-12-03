@@ -41,6 +41,8 @@ export interface ManagedHost {
   managedClient(): SdkSandbox;
   writePrivateFiles(dir: string, files: Record<string, Uint8Array>): Promise<void>;
   removeDirectory(dir: string): Promise<void>;
+  /** The provider definitively reports the sandbox stopped or absent. */
+  gone(): Promise<boolean>;
 }
 
 type Outcome = "rejected" | "unknown";
@@ -158,16 +160,25 @@ export class ManagedLauncher {
   private handle(target: string, epoch: string, pid: number, identity?: OpenSandboxManagedIdentity, bound: Record<string, unknown> = {}): SandboxManagedProcessHandle {
     const request = (op: string, extra: Record<string, unknown> = {}) =>
       this.request(op, { target, epoch, ...(identity ? { identity } : {}), ...bound, ...extra });
+    // A request that fails on a sandbox the provider reports gone found its
+    // answer: nothing runs there any more (as the E2B adapter's absence check).
+    const absent = async (error: unknown): Promise<true> => {
+      if (await this.host.gone().catch(() => false)) return true;
+      throw error;
+    };
     return {
       id: target, pid,
       async getStatus() {
-        const reply = await request("status");
+        let reply: Record<string, unknown>;
+        try { reply = await request("status"); }
+        catch (error) { await absent(error); return "exited"; }
         if (reply.status !== "running" && reply.status !== "exited") throw new Error("Invalid OpenSandbox management status");
         return reply.status;
       },
       async kill(signal: string) {
         if (signal !== "SIGTERM" && signal !== "SIGKILL") throw new TypeError("Unsupported management signal");
-        await request("kill", { signal });
+        try { await request("kill", { signal }); }
+        catch (error) { await absent(error); }
       },
     };
   }
