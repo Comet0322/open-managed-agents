@@ -445,14 +445,14 @@ export class NodeSessionSandboxes {
     await new NodeSessionSandbox(context, undefined, this.options, this.held, () => undefined, state === undefined ? undefined : Promise.resolve(state)).release();
   }
 
-  /** `runtime` plus the warm-up at Session creation and the release of the
-   * Session's sandbox when it stops. */
+  /** `runtime` plus the release of the Session's sandbox when it stops, and
+   * (warmAtCreate) the warm-up at Session creation. The release does not
+   * depend on warming: a Session that ends must never keep its sandbox. */
   warmingLifecycle(runtime: SessionLifecycleCommandPort, sandboxMode: (session: Session) => Promise<"none" | "sandbox">): SessionLifecycleCommandPort {
-    if (this.options.warmAtCreate !== true) return runtime;
     return {
       sessionStarted: async (input) => {
         await runtime.sessionStarted(input);
-        if (await sandboxMode(input.session) === "none") return;
+        if (this.options.warmAtCreate !== true || await sandboxMode(input.session) === "none") return;
         void this.warm(input).catch((error: unknown) => this.options.warn(`sandbox_warm_failed error=${error instanceof Error ? error.message : String(error)}`, input));
       },
       sessionStopped: async (input) => {

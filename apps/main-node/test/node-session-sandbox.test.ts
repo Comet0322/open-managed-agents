@@ -317,11 +317,21 @@ describe("Node Session sandbox warm-up at Session creation", () => {
     expect(t.attached).toEqual([{ runtimeGeneration: "rt_1", attemptId: "a1" }]);
   });
 
-  it("warms from sessionStarted only when enabled and the Session has a sandbox", async () => {
+  it("warms from sessionStarted only when enabled, and always releases on sessionStopped", async () => {
     const started: string[] = [];
     const runtime = { sessionStarted: async () => { started.push("start"); }, sessionStopped: async () => { started.push("stop"); } };
     const off = setup();
-    expect(off.sandboxes.warmingLifecycle(runtime, async () => "sandbox")).toBe(runtime);
+    const offLifecycle = off.sandboxes.warmingLifecycle(runtime, async () => "sandbox");
+    await offLifecycle.sessionStarted({ ...context, sessionId: "sess_1", initialEvents: [] } as never);
+    expect(off.created).toEqual([]);
+    // Without warm-up, the Session's sandbox is still released when the
+    // Session ends (deleted or archived).
+    const release = vi.spyOn(off.sandboxes, "releaseSession").mockResolvedValue(undefined);
+    await offLifecycle.sessionStopped({ workspaceId: "ws_1", sessionId: "sess_1", session: { ...context.session, environmentId: "env_1" }, reason: "deleted" } as never);
+    expect(release).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: "ws_1", session: expect.objectContaining({ id: context.session.id }) }));
+    await offLifecycle.sessionStopped({ workspaceId: "ws_1", sessionId: "sess_none", session: { ...context.session, id: "sess_none", environmentId: "env_1" }, reason: "deleted" } as never);
+    expect(release).toHaveBeenCalledTimes(2);
+    started.length = 0;
     const on = setup({ warmAtCreate: true });
     const lifecycle = on.sandboxes.warmingLifecycle(runtime, async (session) => session.id === "sess_none" ? "none" : "sandbox");
     await lifecycle.sessionStarted({ ...context, sessionId: "sess_none", session: { ...context.session, id: "sess_none" }, initialEvents: [] } as never);
