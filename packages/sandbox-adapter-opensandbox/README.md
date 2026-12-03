@@ -224,7 +224,15 @@ OpenSandbox's Docker runtime with a root image, a file the agent writes is
 root-owned too. Provider isolation remains the boundary.
 
 The image also needs the runner that `OPENMA_WORK_RUNNER_COMMAND` names,
-root-owned, and Node.js for the launcher.
+root-owned, Node.js for the launcher, and `procps` (`ps`): Claude Code stops
+a running Bash tool by walking its process tree with `ps`, which slim images
+lack.
+
+A `user.interrupt` reaches in-sandbox Work as a Work stop. The runner hears it
+from its input feed, sends ACP cancel, and after a short grace
+(`interruptGraceMs`, 3 s) stops the harness, its whole process tree included
+(tools started in sessions of their own too), then ends the turn with
+`end_turn` after the interrupt, as Claude Managed Agents does.
 
 Run the default tests without an OpenSandbox server:
 

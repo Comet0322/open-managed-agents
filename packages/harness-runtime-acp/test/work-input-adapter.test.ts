@@ -113,3 +113,32 @@ it("completes a same-lane batch across an interleaved lane without losing its bo
  await expect(reader.consumedRoot(page.events[1]!,new AbortController().signal)).rejects.toThrow("Consumed Work root is unavailable");
  expect(reads.at(-1)).toEqual({cursor:"1",limit:1});
 });
+
+it("turns the feed's refusal of a stopped Work into one interrupt, then an empty, finished feed", async () => {
+ // The server stops the Work when it accepts a user.interrupt; the feed then
+ // refuses the claim (401, or 409 once stopping is admitted elsewhere).
+ for (const status of [401, 409]) {
+  let calls = 0;
+  const reader = createWorkInputReader(createWorkInputsHttpClient({apiBaseUrl:"https://test",sessionId:"s",sessionsToken:"token",
+   fetch: async () => { calls++; return new Response(null, { status }); }}));
+  const signal = new AbortController().signal;
+  const first = await reader.read({cursor:"c1",limit:100,signal});
+  expect(first.events).toHaveLength(1);
+  expect(first.events[0]).toMatchObject({type:"user.interrupt",id:expect.stringMatching(/^sevt_work_stopped_/),processed_at:expect.any(String)});
+  // The pump requires an advancing cursor whenever events come back.
+  expect(first.cursor).not.toBe("c1");
+  expect(first.hasMore).toBe(false);
+  // The pump reads on from there: nothing more, and no further request.
+  expect(await reader.read({cursor:first.cursor,limit:100,signal})).toEqual({events:[],cursor:first.cursor,hasMore:false});
+  expect(calls).toBe(1);
+  // Any other read (exact readbacks) still meets the refusal.
+  await expect(reader.read({cursor:"c0",limit:1,signal})).rejects.toThrow("Work inputs HTTP " + status);
+ }
+});
+
+it("does not read other failures as a stopped Work", async () => {
+ for (const response of [new Response(null, { status: 500 }), new Response(null, { status: 403 })]) {
+  const reader = createWorkInputReader(createWorkInputsHttpClient({apiBaseUrl:"https://test",sessionId:"s",sessionsToken:"token",fetch:async()=>response}));
+  await expect(reader.read({cursor:null,limit:100,signal:new AbortController().signal})).rejects.toThrow(/Work inputs HTTP (500|403)/);
+ }
+});

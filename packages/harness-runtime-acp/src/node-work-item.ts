@@ -6,6 +6,7 @@ import { createWorkBootstrapHttpClient, type WorkBootstrapClaim, type WorkBootst
 import type { NodeManagedAcpSupervisorAppOptions } from "./node-supervisor.js";
 import { createWorkFinalizationHttpClient, WorkFinalizationTransportError, type WorkFinalizationResult } from "./work-finalization-http.js";
 import { NodeManagedAcpStartupConfigurationFailure, NodeManagedAcpWorkItemFailure, type NodeManagedAcpWorkItemPhase } from "./work-item-failure.js";
+import { onWorkStopped } from "./work-stop-notice.js";
 import Anthropic from "@anthropic-ai/sdk";
 import {
   createClaimedEnvironmentWorkRunner,
@@ -67,6 +68,9 @@ export interface NodeManagedAcpWorkItemRunnerOptions {
   hostWorkspacePath?: string;
   outputPath?: string | null;
   heartbeatIntervalMs?: number;
+  /** After the Work is stopped mid-turn, how long the agent may take to end
+   * the prompt on ACP cancel before the harness is stopped. Default 3000. */
+  interruptGraceMs?: number;
   heartbeatTtlSeconds?: number;
   scheduler?: ClaimedEnvironmentWorkScheduler;
   /** Explicit legacy embedding barrier. Recovery-aware runners use the real
@@ -196,6 +200,22 @@ export function createNodeManagedAcpWorkItemRunner(
         if (state.type !== "committed" && state.type !== "parked") throw error;
       }
     }
+    if (state.type !== "committed" && state.type !== "parked") throw rejected(state);
+    await publish(state, signal);
+    return state.terminal;
+  };
+  /** A turn whose Work was stopped mid-run (an accepted user.interrupt) ends
+   * under this claim, through the finalization endpoints a stopping claim may
+   * still use, with end_turn: as Claude Managed Agents ends an interrupted
+   * turn, and the only public stop reason that fits (the canonical log has no
+   * "interrupted" stop reason; the user.interrupt before it says why). */
+  /** Only a consumed turn with no terminal is this runner's to end; one the
+   * server already settled (an interrupted outcome evaluation) is left as it
+   * is: undefined. */
+  const settleInterrupted = async (turnId: string, signal: AbortSignal) => {
+    const recovered = await finalization.recover(turnId, signal);
+    if (!isOrphanedConsumedTurn(recovered)) return undefined;
+    const state = await finalization.finalize({ turnId, revision: recovered.revision, stopReason: { type: "end_turn" } }, signal);
     if (state.type !== "committed" && state.type !== "parked") throw rejected(state);
     await publish(state, signal);
     return state.terminal;
@@ -333,6 +353,17 @@ export function createNodeManagedAcpWorkItemRunner(
           let revision: number | undefined;
           let phase: NodeManagedAcpWorkItemPhase = "startup";
           let active: import("@open-managed-agents/harness-supervisor").HarnessSupervisorRun | null = null;
+          // Stopped mid-turn: the harness has sent ACP cancel; an agent that
+          // does not end the prompt within the grace is stopped (its whole
+          // process tree, tools included) and the turn settles as interrupted.
+          let workStopped = false;
+          let stopGrace: ReturnType<typeof setTimeout> | undefined;
+          const offWorkStopped = onWorkStopped(() => {
+            if (workStopped) return;
+            workStopped = true;
+            stopGrace = setTimeout(() => { void active?.stop("aborted").catch(() => undefined); }, options.interruptGraceMs ?? 3_000);
+            stopGrace.unref?.();
+          });
           try {
             const boundary = await (await requestStartup("startup-boundary", {})).json() as {revision?: unknown};
             if (!Number.isSafeInteger(boundary.revision) || Number(boundary.revision) < 0) throw new Error("ACP startup boundary unavailable");
@@ -365,6 +396,9 @@ export function createNodeManagedAcpWorkItemRunner(
             });
             phase = "run";
             const result = await active.completed;
+            // A harness stopped because the Work was stopped mid-turn ends
+            // with any exit code; the turn still needs its interrupted terminal.
+            if (workStopped) throw new Error("Managed Environment Work was stopped mid-turn");
             workSignal.throwIfAborted();
             if (result.exitCode !== 0) {
               throw new Error(`ACP harness exited with code ${String(result.exitCode)}`);
@@ -404,6 +438,23 @@ export function createNodeManagedAcpWorkItemRunner(
               try { await active?.stop(workSignal.aborted ? "aborted" : "failed"); }
               catch (cleanupError) { errors.push(cleanupError); }
             };
+            // Only a stop the input feed reported mid-turn: a turn the server
+            // settles itself (an interrupted outcome evaluation) is stopped
+            // through the heartbeat, and is not this runner's to end.
+            const stoppedMidTurn = workStopped;
+            const interruptedTurn = finalizationFailure?.completion?.sessionId === sessionId ? finalizationFailure.completion.turnId : admittedTurn;
+            if (stoppedMidTurn && interruptedTurn && !terminalPublished && failure.phase !== "startup") {
+              await stopActive();
+              try {
+                // The work signal may already be aborted by the stop: settle
+                // on a bounded signal of our own.
+                const terminal = await settleInterrupted(interruptedTurn, AbortSignal.timeout(60_000));
+                if (terminal !== undefined) {
+                  workItemDiagnostic("interrupted", { sessionId, workId, turnId: interruptedTurn, terminalEventId: terminal.eventId });
+                  if (errors.length === 1) return;
+                }
+              } catch (settlementError) { errors.push(settlementError); }
+            }
             if (!settleBeforeStop) await stopActive();
             const completion = finalizationFailure?.completion;
             const turnId = completion?.sessionId === sessionId ? completion.turnId : admittedTurn;
@@ -437,6 +488,9 @@ export function createNodeManagedAcpWorkItemRunner(
               throw new AggregateError(errors, failure.message, { cause: failure });
             }
             throw failure;
+          } finally {
+            offWorkStopped();
+            if (stopGrace !== undefined) clearTimeout(stopGrace);
           }
         },
       });

@@ -1,8 +1,66 @@
 diff --git a/dist/acp-runtime/spawners/node.js b/dist/acp-runtime/spawners/node.js
-index 3e4fb39..70b03c7 100644
+index 3e4fb39..406fa3f 100644
 --- a/dist/acp-runtime/spawners/node.js
 +++ b/dist/acp-runtime/spawners/node.js
-@@ -82,6 +82,11 @@ export class NodeSpawner {
+@@ -1,9 +1,57 @@
+ import { spawn as nodeSpawn } from "node:child_process";
++import { readdirSync, readFileSync } from "node:fs";
+ const activeChildren = new Set();
+ let cleanupHandlersInstalled = false;
++// OMA fork: an agent's tools may run in sessions of their own (setsid), which
++// a process-group signal never reaches; on Linux, find them through /proc.
++function descendantPids(rootPid) {
++    let entries;
++    try {
++        entries = readdirSync("/proc");
++    }
++    catch {
++        return [];
++    }
++    const children = new Map();
++    for (const name of entries) {
++        if (!/^\d+$/.test(name))
++            continue;
++        let stat;
++        try {
++            stat = readFileSync(`/proc/${name}/stat`, "utf8");
++        }
++        catch {
++            continue;
++        }
++        const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
++        if (!children.has(ppid))
++            children.set(ppid, []);
++        children.get(ppid).push(Number(name));
++    }
++    const found = [];
++    const queue = [rootPid];
++    while (queue.length > 0) {
++        for (const pid of children.get(queue.shift()) ?? []) {
++            found.push(pid);
++            queue.push(pid);
++        }
++    }
++    return found;
++}
+ function killProcessTree(child, signal, detached) {
+     if (child.exitCode !== null || child.signalCode !== null)
+         return;
++    // Collected before the signal: once a parent dies its children reparent.
++    if (child.pid !== undefined) {
++        for (const pid of descendantPids(child.pid)) {
++            try {
++                process.kill(pid, signal);
++            }
++            catch {
++                // Gone already.
++            }
++        }
++    }
+     if (detached && child.pid !== undefined) {
+         try {
+             process.kill(-child.pid, signal);
+@@ -82,6 +130,11 @@ export class NodeSpawner {
              stdio: ["pipe", "pipe", "pipe"],
              detached,
          });
@@ -14,7 +72,7 @@ index 3e4fb39..70b03c7 100644
          if (spec.onDiagnosticLine) {
              let buffer = "";
              child.stderr.setEncoding("utf8");
-@@ -214,7 +219,12 @@ function nodeWritableToWeb(stream) {
+@@ -214,7 +267,12 @@ function nodeWritableToWeb(stream) {
              if (stream.destroyed || stream.writableEnded)
                  return;
              return new Promise((resolve, reject) => {
