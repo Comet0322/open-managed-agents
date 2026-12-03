@@ -485,3 +485,63 @@ describe("Work finalization reconnect (find and attach, else unavailable)", () =
     await expect(reconnect(async () => { throw failure; })).rejects.toBe(failure);
   });
 });
+
+describe("Work finalization reconnect through a v1 provider (OpenSandbox)", () => {
+  const holder = "a".repeat(64);
+  const attempt = { workspaceId: "ws_1", sessionId: "sess_1", executionId: "work", attemptId: "environment-work-claim:1", ownerId: "env_1", generation: 1 };
+  const running = (provider: string) => ({ phase: "running", handle: { provider, runtimeId: "physical" }, runStartedAt: 1, latestSnapshot: { status: "none" }, stores: [], outputs: false, version: 1 });
+  const locator = { sandboxId: "physical", id: "slot", epoch: "ep", pid: 42, status: "running", holderHash: holder,
+    identity: { workspaceId: "ws_1", sessionId: "sess_1", workId: "work", attemptId: "environment-work-claim:1" } };
+  const runtime = (checkpoints: string[] = []) => ({
+    runtimeHandle: () => ({ provider: "opensandbox", runtimeId: "physical" }),
+    runtimeCapabilities: () => ({ checkpoint: ["filesystem"] }),
+    checkpoint: async ({ kind }: { kind: string }) => { checkpoints.push(kind); return { provider: "opensandbox", scope: "portable", kind, checkpointId: "snap_1", sourceRuntimeId: "physical" }; },
+    inspectManagedProcessSlot: async () => locator,
+    restoreManagedProcess: async () => ({ id: "slot", pid: 42, getStatus: async () => "running", kill: async () => {} }),
+    readFile: async (path: string) => { expect(path).toBe("/tmp/.oma-warm"); return "gen_1\n"; },
+  });
+  const never = async () => { throw new Error("a cold reconnect never creates, resumes or restores"); };
+  const unused = { create: never, resume: never, restore: never };
+  const sandboxes = (provider: Record<string, unknown>, recorded = "opensandbox", saved: unknown[] = []) => new NodeSessionSandboxes({
+    provider: { name: "opensandbox", provider: { ...unused, ...provider }, env: { OPENSANDBOX_DOMAIN: "x" }, context: () => ({}) },
+    records: { load: async () => running(recorded), save: async (_w: string, _s: string, next: unknown) => { saved.push(next); return true; } },
+    idlePauseMs: IDLE_MS,
+  } as unknown as NodeSessionSandboxOptions);
+  const reconnect = (s: NodeSessionSandboxes) => s.reconnectWork({
+    ...context, terminal: false, sourceAttempt: attempt,
+    workAuthority: { attempt, holderHash: () => holder, isCurrent: async () => true, token: async () => { throw new Error("no token"); } },
+  });
+
+  it("attaches read-only and proves the running process through the launcher's locator", async () => {
+    const attached: unknown[] = [];
+    const s = sandboxes({ connectReadonly: async (handle: unknown, env: unknown) => { attached.push([handle, env]); return runtime(); } });
+    const input = await reconnect(s);
+    expect(attached).toEqual([[{ provider: "opensandbox", runtimeId: "physical" }, { OPENSANDBOX_DOMAIN: "x" }]]);
+    expect(input).toMatchObject({ runtimeGeneration: "gen_1", handle: { provider: "opensandbox", runtimeId: "physical" } });
+  });
+
+  it("returns unavailable when the sandbox is definitively gone", async () => {
+    await expect(reconnect(sandboxes({ connectReadonly: async () => "gone" }))).resolves.toBe("unavailable");
+  });
+
+  it("refuses a provider without a read-only attach, or another provider's record", async () => {
+    await expect(reconnect(sandboxes({}))).rejects.toThrow("unsupported by provider");
+    await expect(reconnect(sandboxes({ connectReadonly: async () => runtime() }, "e2b"))).rejects.toThrow("unsupported by provider");
+  });
+
+  it("refuses a locator bound to another holder", async () => {
+    const other = { ...runtime(), inspectManagedProcessSlot: async () => ({ ...locator, holderHash: "b".repeat(64) }) };
+    await expect(reconnect(sandboxes({ connectReadonly: async () => other }))).rejects.toThrow("does not prove");
+  });
+
+  it("checkpoints a cold reconnect through the provider's own lifecycle", async () => {
+    const checkpoints: string[] = [];
+    const saved: unknown[] = [];
+    const s = sandboxes({ connectReadonly: async () => runtime(checkpoints) }, "opensandbox", saved);
+    const input = await reconnect(s);
+    if (input === "unavailable") throw new Error("unexpected");
+    await s.checkpointNativeWork(input, async () => {});
+    expect(checkpoints).toEqual(["filesystem"]);
+    expect(saved).toHaveLength(1);
+  });
+});

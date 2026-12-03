@@ -409,6 +409,10 @@ export interface SandboxProviderPort<
   /** Delete a portable checkpoint (the Session keeps only its latest
    * snapshot). Omitted = checkpoints wait for the provider's expiry. */
   discard?(checkpoint: SandboxCheckpointHandle, env: SandboxFactoryEnv): Promise<void>;
+  /** Exact attach for Work finalization after a host restart: no resume, no
+   * renewal, no writes. "gone" only for the provider's definitive absence.
+   * Omitted = a restarted host cannot reconnect to this provider's Work. */
+  connectReadonly?(handle: SandboxRuntimeHandle, env: SandboxFactoryEnv): Promise<Runtime | "gone">;
 }
 
 export function supportsSandboxRuntime(

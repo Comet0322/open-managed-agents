@@ -538,6 +538,34 @@ export const sandboxProvider: SandboxProviderPort<OpenSandbox> = {
       throw error instanceof Error && error.message.startsWith("Sandbox reported") ? error : providerError("resume", error);
     }
   },
+  async connectReadonly(handle, env) {
+    if (handle.provider !== "opensandbox" || !handle.runtimeId) throw new Error("Incompatible OpenSandbox runtime handle");
+    const options = optionsFromEnvironment(env);
+    const sdk = await loadSdk();
+    const manager = sdk.SandboxManager.create({ connectionConfig: configuration(sdk, options) });
+    let state: string;
+    try { state = (await manager.getSandboxInfo(handle.runtimeId)).status.state.toLowerCase(); }
+    catch (error) {
+      if (statusCode(error) === 404) return "gone";
+      throw providerError("connect", error);
+    } finally { await manager.close(); }
+    if (["terminated", "deleted"].includes(state)) return "gone";
+    // Never resumed or renewed here: only a running sandbox is attached.
+    if (state !== "running") throw new Error(`OpenSandbox runtime is ${state}; cannot attach read-only`);
+    let client: SdkSandbox | undefined;
+    try {
+      client = await sdk.Sandbox.connect({
+        sandboxId: handle.runtimeId, connectionConfig: configuration(sdk, options),
+        readyTimeoutSeconds: options.readyTimeoutMs / 1000, signal: AbortSignal.timeout(options.readyTimeoutMs),
+      });
+      const probe = await client.commands.run("pwd", {});
+      if (!probe.complete || probe.exitCode) throw new Error("OpenSandbox could not resolve the working directory");
+      return new OpenSandbox(client, options, workspaceRootFromProbe(joinOutputLines(probe.logs.stdout)));
+    } catch (error) {
+      await client?.close();
+      throw error instanceof Error && error.message.startsWith("OpenSandbox") ? error : providerError("connect", error);
+    }
+  },
   async restore(checkpoint, ctx, env) {
     if (checkpoint.provider !== "opensandbox" || checkpoint.scope !== "portable"
       || checkpoint.kind !== "filesystem" || !checkpoint.checkpointId) {

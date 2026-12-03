@@ -283,12 +283,12 @@ export class NodeSessionSandboxes {
     const authority = input.workAuthority;
     const holderHash = authority.holderHash?.();
     if (!state || state.phase !== "running" || !holderHash || !await authority.isCurrent()) throw new Error("Current recorded Work runtime required");
-    // E2B currently supplies the only trusted process-bound holder locator.
-    // A local directory/provider.resume is not a process identity proof.
-    const adapter = this.options.adapter?.adapter;
-    if (state.handle.provider !== "e2b" || adapter?.name !== "e2b") throw new Error("Trusted Work process reconnect unsupported by provider");
-    const read = this.options.adapter?.connectWorkReadonly;
-    if (!read) throw new Error("Trusted Work read-only reconnect unsupported by provider");
+    // The provider must supply an exact read-only attach and a trusted,
+    // process-bound holder locator (checked below): E2B's v2 adapter, or a v1
+    // provider with connectReadonly (OpenSandbox's trusted launcher). A local
+    // directory/provider.resume is not a process identity proof.
+    const read = this.workReadonlyAttach(state.handle.provider);
+    if (!read) throw new Error("Trusted Work process reconnect unsupported by provider");
     const attachedRuntime = await read(state.handle.runtimeId);
     // Find and attach, or report unavailable so the scheduler re-requests a
     // sandbox through openSandbox. A provider read failure propagates.
@@ -345,6 +345,35 @@ export class NodeSessionSandboxes {
       workAuthority:{attempt:authority.attempt,holderHash,isCurrent}};
   }
 
+  /** The exact read-only attach for a recorded provider, if it has one. */
+  private workReadonlyAttach(provider: string): ((runtimeId: string) => Promise<(SandboxPort & SandboxRuntimePort) | "gone">) | undefined {
+    const adapter = this.options.adapter;
+    if (adapter !== undefined) {
+      if (provider !== "e2b" || adapter.adapter.name !== "e2b" || !adapter.connectWorkReadonly) return undefined;
+      return adapter.connectWorkReadonly.bind(adapter);
+    }
+    const v1 = this.options.provider;
+    if (v1 === undefined || v1.name !== provider || typeof v1.provider.connectReadonly !== "function") return undefined;
+    return runtimeId => v1.provider.connectReadonly!({ provider, runtimeId }, v1.env);
+  }
+
+  /** A restarted host has no Session facade: a v1 provider's checkpoint
+   * lifecycle comes from the same bridge a facade composes. It only
+   * checkpoints and discards here, so it never creates or attaches. */
+  private coldWorkLifecycle(): SandboxLifecyclePort<SandboxPort> | undefined {
+    if (this.options.adapter !== undefined) return this.options.adapter.adapter.lifecycle;
+    const v1 = this.options.provider;
+    if (v1 === undefined || typeof v1.provider.connectReadonly !== "function") return undefined;
+    return (fromV1SandboxProvider<SandboxPort & SandboxRuntimePort>({
+      name: v1.name,
+      provider: v1.provider,
+      env: v1.env,
+      context: () => { throw new Error(`${v1.name}: a cold Work checkpoint does not attach or create`); },
+      leaseTtlMs: this.options.v1LeaseTtlMs ?? this.options.idlePauseMs + SANDBOX_LEASE_MARGIN_MS,
+      list: async () => [],
+    }) as unknown as SandboxAdapterPort<SandboxPort>).lifecycle;
+  }
+
   async synchronizeReconnectedWork(input: NodeWorkStorageInput): Promise<void> {
     if (!await input.workAuthority.isCurrent()) throw new Error("Work reconnect authority lost");
     if (!this.options.storage.synchronizeWork) throw new Error("Work storage synchronization unsupported");
@@ -359,7 +388,7 @@ export class NodeSessionSandboxes {
   async checkpointNativeWork(input: NodeWorkStorageInput & { handle: NonNullable<ReturnType<typeof recordedHandle>> }, assertCurrent: () => Promise<void>): Promise<void> {
     let facade: NodeSessionSandbox | undefined;
     try { facade = this.get({ workspaceId: input.workspaceId, session: { id: input.session.id } }); } catch { /* cold reconnect */ }
-    const lifecycle = facade?.workCheckpointLifecycle() ?? this.options.adapter?.adapter.lifecycle;
+    const lifecycle = facade?.workCheckpointLifecycle() ?? this.coldWorkLifecycle();
     if (!lifecycle) throw new Error("Native Work snapshot is unavailable for this sandbox provider");
     const records = this.options.records ?? (this.options.sql ? new SqlSessionSandboxRecords(this.options.sql) : undefined);
     if (!records) throw new Error("Native Work snapshot requires durable Session sandbox records");

@@ -191,6 +191,29 @@ describe("OpenSandbox official SDK adapter", () => {
     }
   });
 
+  it("attaches read-only for Work finalization: no resume, renewal or writes", async () => {
+    const server = mockSdkServer();
+    const handle = { provider: "opensandbox", runtimeId: "sb-1" } as const;
+    const attached = await sandboxProvider.connectReadonly!(handle, env);
+    if (attached === "gone") throw new Error("unexpected");
+    allocations.push(attached);
+    expect(attached.id).toBe("sb-1");
+    const mutating = server.calls.filter(call => /\/(resume|renew-expiration|pause)$/.test(call.url.pathname)
+      || call.url.pathname.includes("/files/") || (call.method === "POST" && call.url.pathname.endsWith("/sandboxes")));
+    expect(mutating).toEqual([]);
+    server.state = "Paused";
+    await expect(sandboxProvider.connectReadonly!(handle, env)).rejects.toThrow("paused; cannot attach read-only");
+    expect(server.calls.some(call => call.url.pathname.endsWith("/resume"))).toBe(false);
+    server.state = "Terminated";
+    expect(await sandboxProvider.connectReadonly!(handle, env)).toBe("gone");
+    server.override = call => call.method === "GET" && call.url.pathname.endsWith("/sb-1")
+      ? Response.json({ code: "NOT_FOUND", message: "gone" }, { status: 404 }) : undefined;
+    expect(await sandboxProvider.connectReadonly!(handle, env)).toBe("gone");
+    server.override = call => call.method === "GET" && call.url.pathname.endsWith("/sb-1") ? new Response("down", { status: 503 }) : undefined;
+    await expect(sandboxProvider.connectReadonly!(handle, env)).rejects.toThrow("OpenSandbox connect failed");
+    await expect(sandboxProvider.connectReadonly!({ provider: "e2b", runtimeId: "x" }, env)).rejects.toThrow("Incompatible");
+  });
+
   it("pauses and resumes the same runtime through the SDK lifecycle API", async () => {
     const server = mockSdkServer();
     const sandbox = await create({ OPENSANDBOX_RUNTIME: "docker" });
