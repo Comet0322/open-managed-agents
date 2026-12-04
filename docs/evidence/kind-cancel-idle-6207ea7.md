@@ -1,5 +1,13 @@
 # Kind proof: an interrupt ends the turn, the Session returns to idle, the next message works
 
+> **Build note.** This run used the wip build `c755736` (branch
+> `wip/opensandbox-work-idle-exit`), which also holds the idle-exit change
+> (c755736, inert here: `OPENMA_WORK_IDLE_EXIT_MS` unset). This file was moved
+> onto the delivery branch `fix/opensandbox-work-reconnect` at e47477c (the
+> file placement fix there is 0d5f120), which does not hold the idle-exit
+> code. A re-proof on the delivery head is in
+> `docs/evidence/kind-delivery-head.md`.
+
 Date: 2026-12-04, local kind cluster `sandbox-dev`.
 
 ## Versions

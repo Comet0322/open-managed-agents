@@ -1,5 +1,13 @@
 # Kind proof: a Session's file resource is placed under /data/attachments; one that cannot be placed is reported
 
+> **Build note.** This run used the wip build `26567da` (branch
+> `wip/opensandbox-work-idle-exit`), which also holds the idle-exit change
+> (c755736, inert here: `OPENMA_WORK_IDLE_EXIT_MS` unset). This file was moved
+> onto the delivery branch `fix/opensandbox-work-reconnect` at e47477c (the
+> file placement fix there is 0d5f120), which does not hold the idle-exit
+> code. A re-proof on the delivery head is in
+> `docs/evidence/kind-delivery-head.md`.
+
 Date: 2026-12-04, local kind cluster `sandbox-dev`.
 
 ## Versions
