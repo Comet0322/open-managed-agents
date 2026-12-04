@@ -233,12 +233,14 @@ describe("forwardMcpProxyTarget — event streams with onFinal", () => {
   /** An upstream SSE answer the test feeds and closes by hand. */
   function eventStream() {
     let control!: ReadableStreamDefaultController<Uint8Array>;
-    const body = new ReadableStream<Uint8Array>({ start(c) { control = c; } });
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({ start(c) { control = c; }, cancel() { cancelled = true; } });
     const encode = (text: string) => new TextEncoder().encode(text);
     return {
       response: () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } }),
       send: (event: string) => control.enqueue(encode(event)),
       close: () => control.close(),
+      cancelled: () => cancelled,
     };
   }
 
@@ -285,6 +287,22 @@ describe("forwardMcpProxyTarget — event streams with onFinal", () => {
     upstream.send("data: one\n\n"); upstream.close();
     expect(await response.text()).toBe("data: one\n\n");
     await vi.waitFor(() => expect(p.log.warn).toHaveBeenCalledWith(expect.objectContaining({ op: "mcp_proxy.stream_observe_failed", error: "classifier down" }), expect.any(String)));
+  });
+
+  it("a client that disconnects cancels the upstream stream, quietly: nothing observed, nothing warned", async () => {
+    const upstream = eventStream();
+    const t = transport([upstream.response]);
+    const p = ports(t.fetch);
+    const onFinal = vi.fn(async () => undefined);
+    const response = await forwardMcpProxyTarget(p, { ...exchange({ upstreamUrl: SERVER, upstreamToken: "token" }), onFinal });
+    const reader = response.body!.getReader();
+    upstream.send("data: one\n\n");
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: one\n\n");
+    await reader.cancel("client went away");
+    await vi.waitFor(() => expect(upstream.cancelled()).toBe(true));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(onFinal).not.toHaveBeenCalled();
+    expect(p.log.warn).not.toHaveBeenCalled();
   });
 
   it("a JSON answer is still buffered and observed before it is returned", async () => {

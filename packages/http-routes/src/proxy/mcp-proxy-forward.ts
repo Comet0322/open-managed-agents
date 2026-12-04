@@ -134,14 +134,12 @@ async function finish(
   // every event back until the upstream closed, and a client waiting for the
   // first one gives up. Pass it through; classify a capped copy when it ends.
   if (response.body !== null && isEventStream(response)) {
-    const [caller, observed] = response.body.tee();
-    void readCapped(observed, MCP_STREAM_OBSERVE_LIMIT)
-      .then((bodyText) => onFinal(result(bodyText)))
-      .catch((error: unknown) => {
-        log.warn({ op: "mcp_proxy.stream_observe_failed", error: error instanceof Error ? error.message : String(error) },
-          "mcp_proxy could not observe an event stream for access loss");
-      });
-    return new Response(caller, { status: response.status, statusText: response.statusText, headers });
+    const observe = (bodyText: string) => Promise.resolve().then(() => onFinal(result(bodyText))).catch((error: unknown) => {
+      log.warn({ op: "mcp_proxy.stream_observe_failed", error: error instanceof Error ? error.message : String(error) },
+        "mcp_proxy could not observe an event stream for access loss");
+    });
+    return new Response(passThrough(response.body, MCP_STREAM_OBSERVE_LIMIT, observe),
+      { status: response.status, statusText: response.statusText, headers });
   }
   const bodyText = await response.text();
   await onFinal(result(bodyText));
@@ -152,20 +150,40 @@ function isEventStream(response: Response): boolean {
   return (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase() === "text/event-stream";
 }
 
-/** The stream's text up to `limit` bytes; the rest is read and dropped, so
- * the caller's branch of the tee is never held back by this one. */
-async function readCapped(stream: ReadableStream<Uint8Array>, limit: number): Promise<string> {
-  const reader = stream.getReader();
+/** The upstream body for the caller, read only as fast as the caller reads
+ * it. Its first `limit` bytes are kept, and handed to `ended` once the
+ * upstream ends. A caller that goes away cancels the upstream body (closing
+ * that connection), and nothing is observed: a disconnect is not an answer
+ * to classify, and not worth a warning. */
+function passThrough(body: ReadableStream<Uint8Array>, limit: number, ended: (text: string) => void): ReadableStream<Uint8Array> {
+  const source = body.getReader();
   const decoder = new TextDecoder();
   let text = "";
   let kept = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (kept >= limit) continue;
-    const chunk = value.byteLength > limit - kept ? value.subarray(0, limit - kept) : value;
-    kept += chunk.byteLength;
-    text += decoder.decode(chunk, { stream: true });
-  }
-  return text + decoder.decode();
+  let cancelled = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      let next: ReadableStreamReadResult<Uint8Array>;
+      try { next = await source.read(); }
+      catch (error) {
+        if (!cancelled) controller.error(error);
+        return;
+      }
+      if (next.done) {
+        controller.close();
+        ended(text + decoder.decode());
+        return;
+      }
+      if (kept < limit) {
+        const chunk = next.value.byteLength > limit - kept ? next.value.subarray(0, limit - kept) : next.value;
+        kept += chunk.byteLength;
+        text += decoder.decode(chunk, { stream: true });
+      }
+      controller.enqueue(next.value);
+    },
+    async cancel(reason) {
+      cancelled = true;
+      await source.cancel(reason).catch(() => undefined);
+    },
+  }, { highWaterMark: 0 });
 }
