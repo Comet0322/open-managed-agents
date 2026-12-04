@@ -30,6 +30,7 @@ export interface NodeSessionStorageDeps {
 
 export function createNodeSessionStorage(deps: NodeSessionStorageDeps): NodeSessionSandboxOptions["storage"] {
   return {
+    placeWorkFiles: ({ workspaceId, session, sandbox }) => deps.inputs(workspaceId).placeFiles({ sandbox, session }),
     async synchronizeWork(input) {
       const { workspaceId, session, sandbox, runtimeGeneration, workAuthority } = input;
       const authorize = () => workAuthority.isCurrent();

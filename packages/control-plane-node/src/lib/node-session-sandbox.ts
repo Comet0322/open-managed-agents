@@ -168,6 +168,9 @@ export interface NodeSessionSandboxOptions {
     }): Promise<void>;
     /** Work turn barrier; separate authority, never a fabricated MA fence. */
     synchronizeWork?(input: NodeWorkStorageInput): Promise<void>;
+    /** Environment Work: the Session's file resources into the sandbox; the
+     * files that could not be placed, with why. */
+    placeWorkFiles?(input: NodeSessionSandboxContext & { sandbox: Pick<SandboxPort, "writeFileBytes"> }): Promise<{ fileId: string; mountPath: string; error: string }[]>;
     /** turn_end / before_stop under the execution fence: Memory write-back and outputs. */
     synchronize(input: NodeSessionSandboxContext & {
       sandbox: SandboxPort;
@@ -749,6 +752,39 @@ export class NodeSessionSandbox implements SandboxPort {
     if (this.workAuthority && !await this.workAuthority.isCurrent()) throw new Error("Work claim lost during Environment setup");
     this.environmentPrepared();
     return prepared;
+  }
+
+  /** Environment Work: places the Session's file resources (nothing on the
+   * host does it for an in-sandbox harness). A file that cannot be placed is
+   * reported as a Session warning the client sees, never dropped silently;
+   * the run goes on without it. Returns the failures. */
+  async placeWorkFiles(): Promise<{ fileId: string; mountPath: string; error: string }[]> {
+    if (!this.context.session.resources.some((resource) => resource.type === "file")) return [];
+    if (this.options.storage.placeWorkFiles === undefined) {
+      const failures = this.context.session.resources.filter((resource) => resource.type === "file")
+        .map((resource) => ({ fileId: String((resource as { fileId?: unknown }).fileId ?? ""), mountPath: String((resource as { mountPath?: unknown }).mountPath ?? ""), error: "this host cannot place file resources for Environment Work" }));
+      await this.reportUnplacedFiles(failures);
+      return failures;
+    }
+    const failures = await this.options.storage.placeWorkFiles({ ...this.context, sandbox: this });
+    await this.reportUnplacedFiles(failures);
+    return failures;
+  }
+
+  private async reportUnplacedFiles(failures: readonly { fileId: string; mountPath: string; error: string }[]): Promise<void> {
+    for (const failure of failures) {
+      const message = `File resource ${failure.fileId} could not be placed at ${failure.mountPath}: ${failure.error}`;
+      // One Session warning: the host's warn hook publishes one itself, so it
+      // is only the fallback when there is no sessionWarning hook.
+      if (this.options.sessionWarning === undefined) {
+        await this.options.warn(`session_resource_unplaced ${message}`, this.context);
+        continue;
+      }
+      this.options.info?.(`session_resource_unplaced ${message}`, this.context);
+      await this.options.sessionWarning(this.context, "session_resources", message).catch(async (error: unknown) => {
+        await this.options.warn(`session_resource_unplaced ${message} (session warning failed: ${error instanceof Error ? error.message : String(error)})`, this.context);
+      });
+    }
   }
 
   /** Execution end (design §0.1 step 7); the sandbox keeps running until the idle pause. */

@@ -351,6 +351,10 @@ export function createNodeEnvironmentWorkWorker(input: {
                     }
                     throw error;
                   }
+                  // The harness runs in the sandbox, so its file resources go in
+                  // here; each one that cannot be placed becomes a Session
+                  // warning (placeWorkFiles), and the run goes on without it.
+                  await observed("session-files", () => sandbox.placeWorkFiles());
                   const { harness, inventory: launchInventory } = prepared;
                   if (!await owned()) throw new Error("Work claim lost during Environment setup");
                   await assertSlotCleanupResolved(slot, { workId: work.id, generation });
