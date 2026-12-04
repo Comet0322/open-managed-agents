@@ -305,6 +305,16 @@ export function preparedNodeManagedSkillFacts(sandbox: SandboxExecutor): readonl
   return facts;
 }
 
+/** Whether `path` exists in the sandbox. The answer is a word of our own, so
+ * it does not depend on how the adapter reports exit codes. */
+async function pathExists(sandbox: Pick<SandboxExecutor, "exec">, path: string): Promise<boolean> {
+  const quoted = `'${path.replaceAll("'", `'\\''`)}'`;
+  const output = await sandbox.exec(`if [ -e ${quoted} ] || [ -L ${quoted} ]; then echo OMA_PATH_PRESENT; else echo OMA_PATH_ABSENT; fi`, 30_000);
+  if (output.includes("OMA_PATH_PRESENT")) return true;
+  if (output.includes("OMA_PATH_ABSENT")) return false;
+  throw new Error("could not check whether the path exists");
+}
+
 /** Materializes the immutable inputs needed by the in-process Node harness.
  * This is deliberately an injected adapter: the runner owns ordering while
  * Files/Skills storage and sandbox I/O stay behind their existing ports. */
@@ -345,16 +355,19 @@ export class NodeManagedSessionInputPreparer {
 
   /** Environment Work: the harness runs in the sandbox, so nothing on the
    * host calls prepareInputs; this places the Session's file resources there.
-   * Each file is tried on its own and every failure is returned (file id,
-   * mount path, reason), so the caller reports it instead of the agent
+   * A path that already exists is left alone: every Work places the files
+   * again (a reused or restored sandbox), and the agent may have edited
+   * them. Each file is tried on its own and every failure is returned (file
+   * id, mount path, reason), so the caller reports it instead of the agent
    * finding the file missing. */
-  async placeFiles(input: { sandbox: Pick<SandboxExecutor, "writeFileBytes">; session: Pick<Session, "resources"> }): Promise<{ fileId: string; mountPath: string; error: string }[]> {
+  async placeFiles(input: { sandbox: Pick<SandboxExecutor, "writeFileBytes" | "exec">; session: Pick<Session, "resources"> }): Promise<{ fileId: string; mountPath: string; error: string }[]> {
     const files = planSessionResourceMounts(input.session.resources.filter((resource) => resource.type === "file"))
       .filter((mount) => mount.type === "file");
     const failures: { fileId: string; mountPath: string; error: string }[] = [];
     for (const file of files) {
       try {
         if (input.sandbox.writeFileBytes === undefined) throw new Error("the sandbox has no binary file writes");
+        if (await pathExists(input.sandbox, file.mountPath)) continue;
         const downloaded = await this.dependencies.files.downloadFile({ fileId: file.fileId });
         if (downloaded.type !== "found") throw new Error("the file was not found");
         await input.sandbox.writeFileBytes.call(input.sandbox, file.mountPath, downloaded.file.content);

@@ -170,7 +170,7 @@ export interface NodeSessionSandboxOptions {
     synchronizeWork?(input: NodeWorkStorageInput): Promise<void>;
     /** Environment Work: the Session's file resources into the sandbox; the
      * files that could not be placed, with why. */
-    placeWorkFiles?(input: NodeSessionSandboxContext & { sandbox: Pick<SandboxPort, "writeFileBytes"> }): Promise<{ fileId: string; mountPath: string; error: string }[]>;
+    placeWorkFiles?(input: NodeSessionSandboxContext & { sandbox: Pick<SandboxPort, "writeFileBytes" | "exec"> }): Promise<{ fileId: string; mountPath: string; error: string }[]>;
     /** turn_end / before_stop under the execution fence: Memory write-back and outputs. */
     synchronize(input: NodeSessionSandboxContext & {
       sandbox: SandboxPort;
@@ -219,6 +219,9 @@ type ManagementDiscovery = { owner: NodeSessionSandbox; pending: ReturnType<Node
 const NO_CREDENTIAL_EGRESS = "Vault credential egress requires PLATFORM_ROOT_SECRET and the ordinary HTTPS PUBLIC_BASE_URL";
 
 /** One facade per runner allocation, found again by the runner's hooks. */
+/** Unplaced file resources already reported, per deployment (its options). */
+const reportedUnplacedFiles = new WeakMap<NodeSessionSandboxOptions, Set<string>>();
+
 export class NodeSessionSandboxes {
   private readonly current = new Map<string, NodeSessionSandbox>();
   /** Warm-ups at Session creation (in flight or done), until the first build adopts them. */
@@ -772,7 +775,16 @@ export class NodeSessionSandbox implements SandboxPort {
   }
 
   private async reportUnplacedFiles(failures: readonly { fileId: string; mountPath: string; error: string }[]): Promise<void> {
+    // Once per sandbox: every Work places the files again, and a file that
+    // could not be placed would otherwise be reported again each time.
+    let runtimeId = "";
+    try { runtimeId = this.runtimeHandle?.()?.runtimeId ?? ""; } catch { /* not open: report */ }
+    const reported = reportedUnplacedFiles.get(this.options) ?? new Set<string>();
+    reportedUnplacedFiles.set(this.options, reported);
     for (const failure of failures) {
+      const key = JSON.stringify([this.context.workspaceId, this.context.session.id, runtimeId, failure.fileId, failure.mountPath]);
+      if (runtimeId !== "" && reported.has(key)) continue;
+      if (runtimeId !== "") reported.add(key);
       const message = `File resource ${failure.fileId} could not be placed at ${failure.mountPath}: ${failure.error}`;
       // One Session warning: the host's warn hook publishes one itself, so it
       // is only the fallback when there is no sessionWarning hook.
