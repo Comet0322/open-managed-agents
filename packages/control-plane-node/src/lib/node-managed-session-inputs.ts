@@ -9,6 +9,7 @@ import {
   assertCommandSucceeded,
   commandScopedRepositoryAccess,
   mountSessionResources,
+  planSessionResourceMounts,
   type RepositoryMount,
 } from "@open-managed-agents/session-runtime";
 import type {
@@ -340,6 +341,28 @@ export class NodeManagedSessionInputPreparer {
       const command = `mkdir -p ${SESSION_OUTPUTS_PATH}`;
       assertCommandSucceeded(command, await input.sandbox.exec(command, 30_000));
     }
+  }
+
+  /** Environment Work: the harness runs in the sandbox, so nothing on the
+   * host calls prepareInputs; this places the Session's file resources there.
+   * Each file is tried on its own and every failure is returned (file id,
+   * mount path, reason), so the caller reports it instead of the agent
+   * finding the file missing. */
+  async placeFiles(input: { sandbox: Pick<SandboxExecutor, "writeFileBytes">; session: Pick<Session, "resources"> }): Promise<{ fileId: string; mountPath: string; error: string }[]> {
+    const files = planSessionResourceMounts(input.session.resources.filter((resource) => resource.type === "file"))
+      .filter((mount) => mount.type === "file");
+    const failures: { fileId: string; mountPath: string; error: string }[] = [];
+    for (const file of files) {
+      try {
+        if (input.sandbox.writeFileBytes === undefined) throw new Error("the sandbox has no binary file writes");
+        const downloaded = await this.dependencies.files.downloadFile({ fileId: file.fileId });
+        if (downloaded.type !== "found") throw new Error("the file was not found");
+        await input.sandbox.writeFileBytes.call(input.sandbox, file.mountPath, downloaded.file.content);
+      } catch (error) {
+        failures.push({ fileId: file.fileId, mountPath: file.mountPath, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return failures;
   }
 
   /** Session init after storage (design §0.1 step 3): repositories, files
