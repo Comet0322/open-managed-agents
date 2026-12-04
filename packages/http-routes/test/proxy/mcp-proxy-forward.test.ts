@@ -228,3 +228,72 @@ describe("forwardMcpProxyTarget — final response hook", () => {
     expect(onFinal).toHaveBeenCalledWith({ status: 200, bodyText: "result-body", refreshed: false, refreshFailed: false, refreshFailureCode: null });
   });
 });
+
+describe("forwardMcpProxyTarget — event streams with onFinal", () => {
+  /** An upstream SSE answer the test feeds and closes by hand. */
+  function eventStream() {
+    let control!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start(c) { control = c; } });
+    const encode = (text: string) => new TextEncoder().encode(text);
+    return {
+      response: () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } }),
+      send: (event: string) => control.enqueue(encode(event)),
+      close: () => control.close(),
+    };
+  }
+
+  it("delivers the first event before the upstream closes, and observes the stream once it ends", async () => {
+    const upstream = eventStream();
+    const t = transport([upstream.response]);
+    const onFinal = vi.fn(async () => undefined);
+    const response = await forwardMcpProxyTarget(ports(t.fetch), { ...exchange({ upstreamUrl: SERVER, upstreamToken: "token" }), onFinal });
+    expect(response.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
+    const reader = response.body!.getReader();
+    const first = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{}}\n\n';
+    upstream.send(first);
+    // The upstream is still open: the event must arrive anyway.
+    const chunk = await Promise.race([reader.read(), new Promise<"stalled">(resolve => setTimeout(() => resolve("stalled"), 1_000))]);
+    expect(chunk).not.toBe("stalled");
+    expect(new TextDecoder().decode((chunk as ReadableStreamReadResult<Uint8Array>).value)).toBe(first);
+    expect(onFinal).not.toHaveBeenCalled();
+    upstream.send("data: second\n\n");
+    upstream.close();
+    let rest = "";
+    for (let next = await reader.read(); !next.done; next = await reader.read()) rest += new TextDecoder().decode(next.value);
+    expect(rest).toBe("data: second\n\n");
+    await vi.waitFor(() => expect(onFinal).toHaveBeenCalledTimes(1));
+    expect(onFinal).toHaveBeenCalledWith({ status: 200, bodyText: first + "data: second\n\n", refreshed: false, refreshFailed: false, refreshFailureCode: null });
+  });
+
+  it("classifies only the first 64 KiB of a long stream", async () => {
+    const upstream = eventStream();
+    const t = transport([upstream.response]);
+    const onFinal = vi.fn(async (_result: { bodyText: string }) => undefined);
+    const response = await forwardMcpProxyTarget(ports(t.fetch), { ...exchange({ upstreamUrl: SERVER, upstreamToken: "token" }), onFinal });
+    const big = `data: ${"x".repeat(40 * 1024)}\n\n`;
+    upstream.send(big); upstream.send(big); upstream.close();
+    expect((await response.text()).length).toBe(big.length * 2);
+    await vi.waitFor(() => expect(onFinal).toHaveBeenCalledTimes(1));
+    expect(onFinal.mock.calls[0]![0].bodyText.length).toBe(64 * 1024);
+  });
+
+  it("an observer failure is logged and never reaches the caller", async () => {
+    const upstream = eventStream();
+    const t = transport([upstream.response]);
+    const p = ports(t.fetch);
+    const response = await forwardMcpProxyTarget(p, { ...exchange({ upstreamUrl: SERVER, upstreamToken: "token" }), onFinal: async () => { throw new Error("classifier down"); } });
+    upstream.send("data: one\n\n"); upstream.close();
+    expect(await response.text()).toBe("data: one\n\n");
+    await vi.waitFor(() => expect(p.log.warn).toHaveBeenCalledWith(expect.objectContaining({ op: "mcp_proxy.stream_observe_failed", error: "classifier down" }), expect.any(String)));
+  });
+
+  it("a JSON answer is still buffered and observed before it is returned", async () => {
+    const t = transport([ok]);
+    const order: string[] = [];
+    const onFinal = vi.fn(async () => { order.push("observed"); });
+    const response = await forwardMcpProxyTarget(ports(t.fetch), { ...exchange({ upstreamUrl: SERVER, upstreamToken: "token" }), onFinal });
+    order.push("returned");
+    expect(order).toEqual(["observed", "returned"]);
+    expect(await response.json()).toEqual({ jsonrpc: "2.0", id: 1, result: { capabilities: {} } });
+  });
+});
