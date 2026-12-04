@@ -1,3 +1,4 @@
+import { workIdleExitMs } from "@open-managed-agents/acp-runtime/work-idle-exit";
 import {nodeWorkOutputJournal} from './node-work-output-journal.js';
 import {preparePiCoreMcp} from './core-custom-mcp-plan.js';
 import { log as logInfo } from "@open-managed-agents/shared/log";
@@ -209,6 +210,7 @@ export function createNodeManagedAcpSupervisorApp(
 ): NodeManagedAcpSupervisorApp {
   const environment = options.environment ?? process.env;
   const installedHarnesses = parseInstalledHarnesses(environment.OPENMA_ACP_HARNESSES);
+  const idleExitMs = workIdleExitMs(environment.OPENMA_WORK_IDLE_EXIT_MS);
   if (installedHarnesses !== null && (options.agentId !== undefined || options.resolveAgent !== undefined)) {
     throw new TypeError("OPENMA_ACP_HARNESSES cannot be combined with agentId or resolveAgent");
   }
@@ -484,6 +486,7 @@ export function createNodeManagedAcpSupervisorApp(
       fetch: options.fetch,
       pollIntervalMs: options.control?.pollIntervalMs,
       scheduler: options.control?.scheduler,
+      ...(idleExitMs === undefined ? {} : { idleExitMs }),
       hasOutcomeEvaluator: options.onTurnComplete !== undefined,
       async onPromptInput(event) {
         const source = isRecord(event.source_position) ? event.source_position : undefined;
