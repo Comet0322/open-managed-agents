@@ -517,3 +517,55 @@ it("rechecks the opt-in interrupt precondition after a CAS conflict without disp
     .toMatchObject({ type: "invalid_request", reason: "failed_precondition" });
   expect(appends).toBe(1);
 });
+
+describe("repeated interrupts while a turn settles", () => {
+  /** The Session revision advances on every append, as the SQL store's does:
+   * the interrupted turn's finalization is a compare-and-set against it. */
+  function settling() {
+    const store = new MemorySessionEventStore();
+    let revision = 7, second = 0, nextEvent = 0;
+    const dispatched: string[][] = [];
+    const counting = Object.assign(Object.create(store) as MemorySessionEventStore, {
+      append: async (input: Parameters<MemorySessionEventStore["append"]>[0]) => { revision += 1; return store.append(input); },
+    });
+    const service = new SessionEventsApplicationService({
+      workspaceId: "workspace_01",
+      store: counting,
+      sessions: { find: async () => structuredClone(activeSession) },
+      execution: { find: async () => ({ session: structuredClone(activeSession), environment: structuredClone(executionEnvironment), revision }) },
+      stream: emptySessionEventStream,
+      dispatch: { sessionEventsAccepted: async (input: { events: Array<{ id: string }> }) => { dispatched.push(input.events.map(event => event.id)); } },
+      clock: { now: () => new Date(Date.parse("2026-08-26T05:00:00.000Z") + (second++) * 1000) },
+      ids: { nextEventId: () => `event_${String(++nextEvent).padStart(2, "0")}`, nextOutcomeId: () => "outcome_01" },
+    } as never);
+    const interrupt = () => service.sendSessionEvents({ sessionId: "session_01", events: [{ type: "user.interrupt" }] });
+    return { store, service, interrupt, dispatched, revision: () => revision,
+      settle: () => store.seed([{ id: "idle_1", type: "session.status_idle", processedAt: new Date(Date.parse("2026-08-26T05:00:00.000Z") + (second++) * 1000).toISOString(), stopReason: { type: "end_turn" } } as SessionEventView]) };
+  }
+
+  it("accepts every repeat as the first interrupt: one append, one stop, the revision held for the finalization", async () => {
+    const t = settling();
+    const first = await t.interrupt();
+    expect(first).toMatchObject({ type: "accepted", events: [{ id: "event_01", type: "user.interrupt" }] });
+    const held = t.revision();
+    // The bridge re-sends every few seconds until the Session is idle.
+    for (let i = 0; i < 8; i++) {
+      expect(await t.interrupt()).toMatchObject({ type: "accepted", events: [{ id: "event_01", type: "user.interrupt" }] });
+    }
+    expect(t.revision()).toBe(held);
+    expect(t.store.appendCalls).toHaveLength(1);
+    expect(t.dispatched).toEqual([["event_01"]]);
+  });
+
+  it("an interrupt after the turn settled, or after new input, is a new interrupt", async () => {
+    const t = settling();
+    await t.interrupt();
+    t.settle();
+    expect(await t.interrupt()).toMatchObject({ type: "accepted", events: [{ type: "user.interrupt" }] });
+    expect(t.store.appendCalls).toHaveLength(2);
+    await t.service.sendSessionEvents({ sessionId: "session_01", events: [{ type: "user.message", content: [{ type: "text", text: "next" }] }] });
+    const third = await t.interrupt();
+    expect(t.store.appendCalls).toHaveLength(4);
+    expect((third as { events: Array<{ id: string }> }).events[0]!.id).not.toBe("event_01");
+  });
+});

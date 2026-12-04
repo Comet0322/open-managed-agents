@@ -340,6 +340,24 @@ export class SessionEventsApplicationService
           if (!stamp) throw new Error("Canonical deferred admission requires ordered history");
           position = { processedAt: stamp, eventId: last.id };
         }
+        // A repeated interrupt while the Session still settles the last one
+        // (no status event and no new message since) changes nothing: it is
+        // accepted as that interrupt and not appended. Appending it would
+        // advance the Session revision under the interrupted turn's
+        // finalization, which is a compare-and-set against that revision, so
+        // a client re-sending interrupts until idle would keep the turn from
+        // ever settling.
+        if (!command.deferUntilToolResults && acceptedEvents.length > 0
+          && acceptedEvents.every(event => event.type === "user.interrupt" && (("sessionThreadId" in event ? event.sessionThreadId : undefined) ?? "sthr_primary") === "sthr_primary")) {
+          let last = -1;
+          for (let index = history.length - 1; index >= 0; index -= 1) {
+            const event = history[index]!;
+            if (event.type === "user.interrupt" && ((("sessionThreadId" in event ? event.sessionThreadId : undefined) as string | null | undefined) ?? "sthr_primary") === "sthr_primary") { last = index; break; }
+          }
+          if (last >= 0 && !history.slice(last + 1).some(event => event.type === "user.message" || event.type.startsWith("session.status_"))) {
+            return { type: "accepted", events: [history[last]!] as SentSessionEvent[] };
+          }
+        }
         const interrupts = idleRequiresActionInterrupt ? [] : acceptedEvents.filter(event => event.type === "user.interrupt");
         const cancelled = (event: SentSessionEvent) => interrupts.some(interrupt => interrupt.sessionThreadId == null || interrupt.sessionThreadId === (("sessionThreadId" in event ? event.sessionThreadId : undefined) ?? "sthr_primary"));
         const answered = new Set(history.concat(acceptedEvents).flatMap(event => event.type === "user.custom_tool_result" ? [event.customToolUseId] : event.type === "user.tool_result" || event.type === "user.tool_confirmation" ? [event.toolUseId] : []));
