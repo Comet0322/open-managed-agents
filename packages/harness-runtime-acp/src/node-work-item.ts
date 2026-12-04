@@ -270,6 +270,10 @@ export function createNodeManagedAcpWorkItemRunner(
       let currentSignal: AbortSignal | undefined;
       suppressFinallyStop = true;
       stopFailure = undefined;
+      // Set when the Work was stopped with no turn open: the run ends without
+      // a turn to settle, and its stop is not a failure.
+      let stoppedWithoutTurn = false;
+      try {
       await lifecycle.run({
         environmentId,
         sessionId,
@@ -364,7 +368,13 @@ export function createNodeManagedAcpWorkItemRunner(
           const offWorkStopped = onWorkStopped(() => {
             if (workStopped) return;
             workStopped = true;
+            // No turn open: nothing to cancel. The Work's heartbeat ends the
+            // run; the agent is not stopped early.
+            if (admittedTurn === undefined) return;
             stopGrace = setTimeout(() => {
+              // The turn completed within the grace: an ordinary completion,
+              // and a resident harness is not stopped for it.
+              if (admittedTurn === undefined) return;
               stoppedByGrace = true;
               void active?.stop("aborted").catch(() => undefined);
             }, options.interruptGraceMs ?? 3_000);
@@ -417,6 +427,13 @@ export function createNodeManagedAcpWorkItemRunner(
             // one turn's receipt. Legacy explicit test harness path retained.
             suppressFinallyStop = recoveryAware;
           } catch (error) {
+            // Stopped with no turn open (idle, or its turn completed within
+            // the grace): nothing to settle, and not a failure.
+            if (workStopped && !stoppedByGrace && admittedTurn === undefined && workSignal.aborted && !isFinalizationFailure(error)) {
+              stoppedWithoutTurn = true;
+              await active?.stop("aborted").catch(() => undefined);
+              throw error;
+            }
             const failure = error instanceof NodeManagedAcpWorkItemFailure
               ? error : new NodeManagedAcpWorkItemFailure(
                 isFinalizationFailure(error) ? "finalization" : phase, error,
@@ -501,6 +518,11 @@ export function createNodeManagedAcpWorkItemRunner(
           }
         },
       });
+      } catch (error) {
+        if (!stoppedWithoutTurn) throw error;
+        workItemDiagnostic("stopped", { sessionId, workId });
+        return;
+      }
       if (stopFailure !== undefined) throw stopFailure;
     },
   };
