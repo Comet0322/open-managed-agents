@@ -95,6 +95,13 @@ verification. Without an explicit catalog, legacy `version: "1"` still resolves
 preinstalled agents; it does not pin their software version. New integrations
 should select a published release as above.
 
+A registry pin (`agent.registry`) whose id and pinned version are already in
+`OPENMA_ACP_HARNESSES` launches the image's installed harness instead of
+installing the pinned package: no npm install, and so no package integrity
+check either. The operator who built the image vouches for what is at that
+path; build it from the same pinned package (and verify it there), keep the
+command root-owned and read-only, and scan the image like any other.
+
 Custom integrations may compose `createNodeManagedAcpSupervisorApp()` from
 `@open-managed-agents/harness-runtime-acp/node-supervisor`. The Console does not
 yet provide a selector for this Runtime Profile lane.

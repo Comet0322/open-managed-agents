@@ -257,6 +257,18 @@ Add a model card. Runs a 6-second capability probe so a bad key fails loudly. Bo
 }
 ```
 
+A `custom_headers` value that is exactly `{{session.metadata.<key>}}`, on an
+`x-oma-*` header, is filled from the calling Session's metadata by the hosted
+inference proxy (and the header is left out when the Session has no value);
+inbound `x-oma-*` headers from the sandbox are dropped. Header names are
+case-insensitive, and a card may not hold two spellings of one name. These
+headers **attribute** a request to a Session; they do not **authenticate**
+it: Session metadata is whatever the Session's creator set, and anyone who
+can reach the upstream gateway directly can send any `x-oma-*` value. A
+gateway may rely on them only for requests whose transport identity is OMA's
+(mTLS, a mesh identity such as an Istio AuthorizationPolicy on OMA's service
+account, or a network path only OMA has).
+
 `provider` is an open Pi provider id, not an OpenMA enum. Pi built-ins include
 `anthropic`, `openai`, `deepseek`, `openrouter`, `google`, `minimax`, and more.
 Legacy aliases `ant`, `oai`, `ant-compatible`, and `oai-compatible` remain

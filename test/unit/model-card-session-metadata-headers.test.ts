@@ -32,6 +32,9 @@ describe("model card Session metadata headers", () => {
     expect(() => validateModelCardHeaders({ "x-oma-task": "{{session.title}}" })).toThrow("whole value");
     expect(() => validateModelCardHeaders("x" as never)).toThrow("object");
     expect(() => validateModelCardHeaders({ "x-oma-task": 3 } as never)).toThrow("string");
+    // One header, two spellings: which value goes out would be up to a merge.
+    expect(() => validateModelCardHeaders({ "X-Oma-Task": "literal", "x-oma-task": "{{session.metadata.task_id}}" })).toThrow("the same header");
+    expect(() => validateModelCardHeaders({ "x-extra": "1", "X-EXTRA": "2" })).toThrow("the same header");
   });
 
   it("fills values only from sendable Session metadata strings", () => {

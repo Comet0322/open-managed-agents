@@ -9,6 +9,11 @@
 // header a caller sends, so a sandbox can neither forge nor keep one when its
 // Session has no value. Session metadata is set by whoever creates or updates
 // the Session through the API; the sandbox and Work tokens cannot.
+//
+// These headers attribute a request to a Session; they do not authenticate
+// it. A gateway may rely on them only for requests whose transport identity
+// is OMA's (mTLS, a mesh identity, a network path only OMA has): anyone who
+// can reach the gateway directly can send any `x-oma-*` value.
 
 const TEMPLATE = /^\{\{\s*session\.metadata\.([A-Za-z0-9_.-]{1,128})\s*\}\}$/u;
 const METADATA_HEADER = /^x-oma-[a-z0-9][a-z0-9-]{0,62}$/u;
@@ -54,6 +59,15 @@ export function splitModelCardHeaders(headers: Record<string, string> | null | u
 export function validateModelCardHeaders(headers: Record<string, string> | null | undefined): void {
   if (headers === null || headers === undefined) return;
   if (typeof headers !== "object" || Array.isArray(headers)) throw new ModelCardHeadersError("custom_headers must be an object");
+  // Header names are case-insensitive: two spellings of one name would leave
+  // which value is sent to the order of a merge (a literal X-Oma-Task and a
+  // template x-oma-task: the literal goes out when the Session has no value).
+  const seen = new Map<string, string>();
+  for (const name of Object.keys(headers)) {
+    const other = seen.get(name.toLowerCase());
+    if (other !== undefined) throw new ModelCardHeadersError(`custom_headers.${name} and custom_headers.${other} are the same header`);
+    seen.set(name.toLowerCase(), name);
+  }
   for (const [name, value] of Object.entries(headers)) {
     if (typeof value !== "string") throw new ModelCardHeadersError(`custom_headers.${name} must be a string`);
     if (!value.includes("{{")) continue;
