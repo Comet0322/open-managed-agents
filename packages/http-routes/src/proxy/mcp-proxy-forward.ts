@@ -16,8 +16,10 @@ export interface McpProxyExchange {
   signal?: AbortSignal | null;
   /** Log correlation only. */
   audit: { sessionId?: string; serverName?: string; callerKind: "http" | "rpc-mcp" | "rpc-outbound" };
-  /** Sees the final upstream response (access-loss classification). The
-   * body is then buffered; without it the response streams through. */
+  /** Sees the final upstream response (access-loss classification). A
+   * plain body is buffered first; an event stream (text/event-stream) is
+   * passed through as it arrives and observed once it ends. Without it the
+   * response streams through. */
   onFinal?: (result: McpProxyFinalResult) => Promise<void>;
 }
 
@@ -48,7 +50,7 @@ export async function forwardMcpProxyTarget(
       ? await ports.managedCredentials().forward(exchange.workspaceId, target.managed, send)
       : await forwardWithLegacyRefresh(ports, exchange.workspaceId, target, send);
   logExchange(ports.log, exchange, outcome, started);
-  return finish(outcome, exchange.onFinal);
+  return finish(outcome, exchange.onFinal, ports.log);
 }
 
 function sentOnce(response: Response): ForwardOutcome {
@@ -108,14 +110,17 @@ function logExchange(
   else log.info(fields, outcome.refreshed ? "mcp_proxy forward (after refresh)" : "mcp_proxy forward");
 }
 
+/** How much of an event stream access-loss classification sees. */
+export const MCP_STREAM_OBSERVE_LIMIT = 64 * 1024;
+
 async function finish(
   outcome: ForwardOutcome,
   onFinal: McpProxyExchange["onFinal"],
+  log: McpProxyPorts["log"],
 ): Promise<Response> {
   if (onFinal === undefined) return outcome.response;
   const { response } = outcome;
-  const bodyText = await response.text();
-  await onFinal({
+  const result = (bodyText: string) => ({
     status: response.status,
     bodyText,
     refreshed: outcome.refreshed,
@@ -124,5 +129,43 @@ async function finish(
   });
   const headers = new Headers(response.headers);
   for (const name of ["content-length", "content-encoding", "transfer-encoding"]) headers.delete(name);
+  // An event stream (Streamable HTTP's SSE answer, a subscriptions/listen
+  // stream) may stay open for the whole session: buffering it would hold
+  // every event back until the upstream closed, and a client waiting for the
+  // first one gives up. Pass it through; classify a capped copy when it ends.
+  if (response.body !== null && isEventStream(response)) {
+    const [caller, observed] = response.body.tee();
+    void readCapped(observed, MCP_STREAM_OBSERVE_LIMIT)
+      .then((bodyText) => onFinal(result(bodyText)))
+      .catch((error: unknown) => {
+        log.warn({ op: "mcp_proxy.stream_observe_failed", error: error instanceof Error ? error.message : String(error) },
+          "mcp_proxy could not observe an event stream for access loss");
+      });
+    return new Response(caller, { status: response.status, statusText: response.statusText, headers });
+  }
+  const bodyText = await response.text();
+  await onFinal(result(bodyText));
   return new Response(bodyText, { status: response.status, statusText: response.statusText, headers });
+}
+
+function isEventStream(response: Response): boolean {
+  return (response.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase() === "text/event-stream";
+}
+
+/** The stream's text up to `limit` bytes; the rest is read and dropped, so
+ * the caller's branch of the tee is never held back by this one. */
+async function readCapped(stream: ReadableStream<Uint8Array>, limit: number): Promise<string> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let kept = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (kept >= limit) continue;
+    const chunk = value.byteLength > limit - kept ? value.subarray(0, limit - kept) : value;
+    kept += chunk.byteLength;
+    text += decoder.decode(chunk, { stream: true });
+  }
+  return text + decoder.decode();
 }
