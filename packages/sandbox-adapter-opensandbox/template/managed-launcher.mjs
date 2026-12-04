@@ -197,7 +197,9 @@ export class State {
 
   write(data) {
     const tmp = `${this.file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flag: "w" });
+    // Never through a link planted at the temporary name.
+    fs.rmSync(tmp, { force: true });
+    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flag: "wx" });
     fs.renameSync(tmp, this.file);
   }
 
@@ -352,7 +354,17 @@ export async function supervise(state, id) {
     const record = data.records.find(entry => entry.id === id);
     return record && data.current === id ? record : undefined;
   };
-  if (!(await persist(state, data => mine(data)?.status === "starting"))) return;
+  // The claim must still be live, and is renewed for the spawn: a start
+  // treats a starting record older than STALE_MS as abandoned and takes the
+  // slot, so a supervisor that stalled past it must not spawn as well.
+  const claimed = await persist(state, data => {
+    const record = mine(data);
+    if (record?.status !== "starting") return false;
+    if (Date.now() - record.claimedAt >= STALE_MS) { record.status = "failed"; return false; }
+    record.claimedAt = Date.now();
+    return true;
+  });
+  if (!claimed) return;
   let child;
   try {
     // No pipes: the process talks to its control plane directly. Its output
@@ -374,8 +386,13 @@ export async function supervise(state, id) {
       // Read now: the process may be gone by the time the lock is held.
       const startTime = procStat(child.pid)?.start;
       void persist(state, data => {
-        const record = data.records.find(entry => entry.id === id);
-        if (record?.status !== "starting") return;
+        const record = mine(data);
+        if (record?.status !== "starting") {
+          // The slot moved on while this child started: it must not run beside
+          // the slot's current process.
+          try { process.kill(-child.pid, "SIGKILL"); } catch { /* gone */ }
+          return;
+        }
         Object.assign(record, { pid: child.pid, start: startTime, status: "running", startedAt: new Date().toISOString() });
       }).then(resolve);
     });

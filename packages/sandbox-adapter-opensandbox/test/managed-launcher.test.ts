@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 // @ts-expect-error -- plain ESM shipped into images, no type declarations
-import { DEFAULT_PATH, State, VERSION, checkSpec, holderBinding, inspect, kill, logFile, readRequest, start, status, trustedFile } from "../template/managed-launcher.mjs";
+import { DEFAULT_PATH, State, VERSION, checkSpec, holderBinding, inspect, kill, logFile, readRequest, start, status, supervise, trustedFile } from "../template/managed-launcher.mjs";
 
 const launcher = fileURLToPath(new URL("../template/managed-launcher.mjs", import.meta.url));
 const states: { dir: string; read(): { records: { pid: number }[] } }[] = [];
@@ -220,6 +220,20 @@ describe("trusted OpenSandbox management launcher", () => {
       .rejects.toThrow("native spawn failed");
     expect(fs.readdirSync(s.dir).filter(name => name.endsWith(".spec.json"))).toEqual([]);
     expect((await start(s, { spec: { command: process.execPath, args: ["-e", ""], env: {} } }, trusted)).pid).toBeGreaterThan(0);
+  });
+
+  it("a supervisor whose claim went stale does not spawn: a start may already have taken the slot", async () => {
+    const s = state();
+    const id = "stale-claim";
+    await s.update((data: { records: unknown[]; current?: string }) => {
+      data.records = [{ id, pid: 0, identity, status: "starting", claimedAt: Date.now() - 31_000 }];
+      data.current = id;
+    });
+    fs.writeFileSync(path.join(s.dir, `${id}.spec.json`), JSON.stringify(forever()), { mode: 0o600 });
+    await supervise(s, id);
+    expect(s.read().records).toMatchObject([{ id, pid: 0, status: "failed" }]);
+    // The credential handoff did not stay on disk either.
+    expect(fs.readdirSync(s.dir).filter(name => name.endsWith(".spec.json"))).toEqual([]);
   });
 
   it("trusts only regular root-owned files no one else can write", () => {
