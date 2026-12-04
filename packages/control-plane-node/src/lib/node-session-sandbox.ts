@@ -261,6 +261,17 @@ export class NodeSessionSandboxes {
     return nodeCredentialEgress(this.options.relay());
   }
 
+  /** The idle pause for a Session whose Work ended, through a facade of its
+   * own: it is never registered as the Session's current facade (get() and
+   * a Work finalization's facade check keep theirs) and does not take a
+   * pending warm-up. */
+  idlePauseSession(input: NodeSessionSandboxContext): Promise<"paused" | "skipped"> {
+    const context = { workspaceId: input.workspaceId, session: input.session, environment: input.environment };
+    const sandbox = new NodeSessionSandbox(context, undefined, this.options, this.held, () => undefined, undefined, undefined, this.managementDiscoveries);
+    sandbox.bind({ context });
+    return sandbox.idlePause();
+  }
+
   build(input: NodeSessionSandboxContext & {
     allocationId?: string;
     runtimeGeneration?: string;
