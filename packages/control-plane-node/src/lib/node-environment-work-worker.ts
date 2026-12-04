@@ -35,6 +35,35 @@ export function sameGatewayOrigin(a: string, b: string): boolean | undefined {
   } catch { return undefined; }
 }
 
+/** How long a Work sealed for another gateway origin is left for a host
+ * that still serves it (a rolling PUBLIC_BASE_URL change): after this, no
+ * host is expected to, and it is stopped. */
+export const WORK_ORIGIN_GRACE_MS = 600_000;
+
+export function workOriginGraceMs(value: string | undefined): number {
+  if (value === undefined || value.trim() === "") return WORK_ORIGIN_GRACE_MS;
+  const ms = Number(value);
+  if (!Number.isSafeInteger(ms) || ms <= 0) throw new TypeError("OPENMA_WORK_ORIGIN_GRACE_MS must be a positive integer of milliseconds");
+  return ms;
+}
+
+/** What this host does with a Work sealed for `sealedOrigin`: run it (the
+ * same origin), skip it for a host that still serves the old origin (only
+ * within the grace after the Work was queued), or stop it (the grace ran
+ * out, or the sealed origin does not parse: no host can ever run it). A
+ * stopped Work's pending input is queued again as new Work, sealed for the
+ * current origin, by the scheduling recovery. */
+export function workOriginDecision(input: { sealedOrigin: string; origin: string; createdAt: string; now: number; graceMs: number }):
+  | { type: "run" } | { type: "skip" } | { type: "stop"; reason: "gateway_origin_invalid" | "gateway_origin_expired" } {
+  const same = sameGatewayOrigin(input.sealedOrigin, input.origin);
+  if (same === undefined) return { type: "stop", reason: "gateway_origin_invalid" };
+  if (same) return { type: "run" };
+  const queued = Date.parse(input.createdAt);
+  // A queue time that does not parse cannot prove the Work is young.
+  if (!Number.isFinite(queued) || input.now - queued >= input.graceMs) return { type: "stop", reason: "gateway_origin_expired" };
+  return { type: "skip" };
+}
+
 function reservationReclaimMs(value: string | undefined): number {
   if (value === undefined || value.trim() === "") return WORK_RESERVATION_RECLAIM_MS;
   const ms = Number(value);
@@ -70,6 +99,7 @@ export function createNodeEnvironmentWorkWorker(input: {
   )) throw new TypeError("A trusted E2B worker requires the fixed preinstalled command and argv");
   const origin = input.config.http.publicBaseUrl;
   const reclaimOlderThanMs = reservationReclaimMs(env.OPENMA_WORK_RESERVATION_RECLAIM_MS);
+  const originGraceMs = workOriginGraceMs(env.OPENMA_WORK_ORIGIN_GRACE_MS);
   const controller = new AbortController();
   const workers = new Map<string, { worker: ManagedEnvironmentWorker; completed: Promise<void> }>();
   // Management handles only, never ownership/lease state. SQL remains authority.
@@ -216,10 +246,12 @@ export function createNodeEnvironmentWorkWorker(input: {
                 if (!capability || !stored?.claim || stored.work.environmentId !== scope.environmentId || stored.secret.sessionsToken !== capability.sessionsToken) throw new Error("Work delivery rejected");
                 // A Work secret sealed for another origin (PUBLIC_BASE_URL changed
                 // since it was queued, or this replica is not yet rolled) cannot
-                // be dispatched by this host; one with that origin may.
-                const sameOrigin = sameGatewayOrigin(capability.gatewayBaseUrl, origin);
-                if (sameOrigin === undefined) throw new Error("Work delivery rejected");
-                if (!sameOrigin) throw new WorkDispatchRejectedError("gateway_origin_changed");
+                // be dispatched by this host; one with that origin may, for the
+                // length of a rollout. After that, or when the sealed origin does
+                // not parse, no host can: the Work is stopped.
+                const decision = workOriginDecision({ sealedOrigin: capability.gatewayBaseUrl, origin, createdAt: stored.work.createdAt, now: Date.now(), graceMs: originGraceMs });
+                if (decision.type === "skip") throw new WorkDispatchRejectedError("gateway_origin_changed");
+                if (decision.type === "stop") throw new WorkDispatchRejectedError(decision.reason, { stop: true });
                 const generation = stored.claim.generation;
                 dispatchSpan.setAttribute("execution.generation", generation);
                 const observed = <T>(operation: string, run: () => Promise<T>) => traceSandboxOperation(input.tracer, `work.dispatch.${operation}`, {
