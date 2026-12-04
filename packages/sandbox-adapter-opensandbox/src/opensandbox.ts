@@ -423,6 +423,13 @@ export class OpenSandbox implements SandboxPort, SandboxRuntimePort, SandboxDupl
     );
     return process;
   }
+  /** Releases this object's client and launcher connection; the sandbox
+   * keeps running (a read-only reconnect is done with it). */
+  async close(): Promise<void> {
+    if (this.destroyed) return;
+    this.managed.close();
+    await this.client.close().catch(() => undefined);
+  }
   async destroy(): Promise<void> {
     if (this.destroyed) return;
     this.managed.close();

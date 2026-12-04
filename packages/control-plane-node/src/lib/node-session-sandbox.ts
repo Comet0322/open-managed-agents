@@ -219,6 +219,13 @@ type ManagementDiscovery = { owner: NodeSessionSandbox; pending: ReturnType<Node
 const NO_CREDENTIAL_EGRESS = "Vault credential egress requires PLATFORM_ROOT_SECRET and the ordinary HTTPS PUBLIC_BASE_URL";
 
 /** One facade per runner allocation, found again by the runner's hooks. */
+/** Closes a read-only reconnect's client (connections only; the sandbox and
+ * its processes keep running). Best effort. */
+export async function closeReadonlyRuntime(runtime: object): Promise<void> {
+  const close = (runtime as { close?: () => Promise<void> }).close;
+  if (typeof close === "function") await close.call(runtime).catch(() => undefined);
+}
+
 /** Unplaced file resources already reported, per deployment (its options). */
 const reportedUnplacedFiles = new WeakMap<NodeSessionSandboxOptions, Set<string>>();
 
@@ -299,6 +306,9 @@ export class NodeSessionSandboxes {
     // Find and attach, or report unavailable so the scheduler re-requests a
     // sandbox through openSandbox. A provider read failure propagates.
     if (attachedRuntime === "gone") return "unavailable";
+    // The read-only client is the caller's once this returns; until then a
+    // refusal closes it (it holds connections, never the sandbox).
+    try {
     if (this.options.adapter?.nativeWorkBucket) configureNodeNativeStorage(attachedRuntime,this.options.adapter.nativeWorkBucket);
     const attachedHandle = attachedRuntime.runtimeHandle();
     if (attachedHandle.provider !== state.handle.provider || attachedHandle.runtimeId !== state.handle.runtimeId) throw new Error("Work reconnect returned a different runtime");
@@ -349,6 +359,10 @@ export class NodeSessionSandboxes {
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(generation)) throw new Error("Recorded Work physical generation unavailable");
     return {...input,sandbox:runtime,runtimeGeneration:generation,handle:state.handle,
       workAuthority:{attempt:authority.attempt,holderHash,isCurrent}};
+    } catch (error) {
+      await closeReadonlyRuntime(attachedRuntime);
+      throw error;
+    }
   }
 
   /** The exact read-only attach for a recorded provider, if it has one. */

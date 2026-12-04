@@ -544,6 +544,17 @@ describe("Work finalization reconnect through a v1 provider (OpenSandbox)", () =
     await expect(reconnect(sandboxes({ connectReadonly: async () => other }))).rejects.toThrow("does not prove");
   });
 
+  it("closes the read-only client when it refuses the reconnect, and hands it over open otherwise", async () => {
+    let closed = 0;
+    const closing = (r: ReturnType<typeof runtime>) => ({ ...r, close: async () => { closed += 1; } });
+    const other = closing({ ...runtime(), inspectManagedProcessSlot: async () => ({ ...locator, holderHash: "b".repeat(64) }) });
+    await expect(reconnect(sandboxes({ connectReadonly: async () => other }))).rejects.toThrow("does not prove");
+    expect(closed).toBe(1);
+    const input = await reconnect(sandboxes({ connectReadonly: async () => closing(runtime()) }));
+    expect(input).not.toBe("unavailable");
+    expect(closed).toBe(1);
+  });
+
   it("checkpoints a cold reconnect through the provider's own lifecycle", async () => {
     const checkpoints: string[] = [];
     const saved: unknown[] = [];

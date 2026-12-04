@@ -4,7 +4,7 @@ import type { WorkFinalizationHostPort, WorkFinalizationScope } from "@open-mana
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type { BlobStore } from "@open-managed-agents/blob-store";
 import { environmentWorkSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
-import type { NodeSessionSandboxes } from "../node-session-sandbox.js";
+import { closeReadonlyRuntime, type NodeSessionSandboxes } from "../node-session-sandbox.js";
 import type { createNodeWorkArtifactPublisher } from "../../openai-artifact-publication.js";
 
 export interface NodeWorkFinalizationHostDependencies {
@@ -91,7 +91,10 @@ export async function createNodeWorkFinalizationHost(deps: NodeWorkFinalizationH
     // The provider definitively reports the recorded sandbox absent: nothing to
     // finalize here; the scheduler re-requests a sandbox through openSandbox.
     if (physical === "unavailable") return "unavailable" as const;
-    if (physical.environment.id !== c.environmentId || physical.workAuthority.holderHash !== held[0].h) throw new Error("Physical Work holder lost");
+    // A cold reconnect's read-only client is ours to close; a local facade's
+    // runtime belongs to its open sandbox.
+    const close = async () => { if (!facade) await closeReadonlyRuntime(physical.sandbox); };
+    if (physical.environment.id !== c.environmentId || physical.workAuthority.holderHash !== held[0].h) { await close(); throw new Error("Physical Work holder lost"); }
     const physicalCurrent = async () => {
       const saved = await deps.sql.prepare('SELECT value FROM kv_entries WHERE tenant_id=? AND "key"=?')
         .bind(c.workspaceId, `session_sandbox_state:${c.sessionId}`).first<{value:string}>();
@@ -127,8 +130,9 @@ export async function createNodeWorkFinalizationHost(deps: NodeWorkFinalizationH
       return row?.sandbox_token_hashes === holderDocument;
     };
     const assertCurrent = async () => { if (!await current()) throw new Error("Work finalization authority lost"); };
-    await assertCurrent();
-    return { facade, physical, holderDocument, expiresAt: new Date(Number(row.claim_at) + Number(row.heartbeat_ttl_seconds) * 1000).toISOString(), current, assertCurrent };
+    try { await assertCurrent(); }
+    catch (error) { await close(); throw error; }
+    return { facade, physical, holderDocument, expiresAt: new Date(Number(row.claim_at) + Number(row.heartbeat_ttl_seconds) * 1000).toISOString(), current, assertCurrent, close };
   }
   const stage = <T>(scope: WorkFinalizationScope, operation: string, run: () => Promise<T>) => {
     const c = scope.claim;
@@ -144,6 +148,7 @@ export async function createNodeWorkFinalizationHost(deps: NodeWorkFinalizationH
       }
       const captured = await stage(scope, "finalize-capture", () => capture(scope));
       if (captured === "unavailable") return {type:"unavailable"};
+      try {
       const {facade, physical, assertCurrent} = captured;
       const c = scope.claim;
       // Capture the actual persisted handle, not an arbitrary caller runtime ID.
@@ -159,15 +164,18 @@ export async function createNodeWorkFinalizationHost(deps: NodeWorkFinalizationH
       await assertCurrent();
       prepared.set(key, {expiresAt: Date.now() + preparedTtlMs, current: async () => await captured.current() && await scope.isCurrent()});
       return {type:"prepared"};
+      } finally { await captured.close(); }
     }),
     publish: scope => serial(scope, async () => {
       const captured = await stage(scope, "publish-capture", () => capture(scope));
       if (captured === "unavailable") return {type:"unavailable"};
+      try {
       const {physical,current,assertCurrent} = captured;
       await stage(scope, "publish-artifacts", () => deps.afterExecution({...physical, terminal:scope.terminal, isCurrent:current}));
       await assertCurrent();
       prepared.delete(preparedKey(scope));
       return {type:"published"};
+      } finally { await captured.close(); }
     }),
   };
 }
