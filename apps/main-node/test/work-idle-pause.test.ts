@@ -51,7 +51,8 @@ describe("pause after an idle Work exit", () => {
     const f = fixture();
     expect(await f.pause()).toBe("paused");
     expect(f.built).toEqual([{ workspaceId: "ws", session: expect.objectContaining({ id: "sess" }), environment: expect.objectContaining({ id: "env" }) }]);
-    expect(f.db.asked[0]).toEqual([expect.stringContaining("state IN ('queued', 'starting', 'active', 'stopping')"), "ws", "sess"]);
+    // A stopping Work counts only while its lease holds.
+    expect(f.db.asked[0]).toEqual([expect.stringContaining("state = 'stopping' AND claim_at + heartbeat_ttl_seconds * 1000 > ?"), "ws", "sess", NOW]);
   });
 
   it("leaves the sandbox to new Work that input already queued", async () => {
