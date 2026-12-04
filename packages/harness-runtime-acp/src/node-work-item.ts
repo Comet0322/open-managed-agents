@@ -6,7 +6,7 @@ import { createWorkBootstrapHttpClient, type WorkBootstrapClaim, type WorkBootst
 import type { NodeManagedAcpSupervisorAppOptions } from "./node-supervisor.js";
 import { createWorkFinalizationHttpClient, WorkFinalizationTransportError, type WorkFinalizationResult } from "./work-finalization-http.js";
 import { NodeManagedAcpStartupConfigurationFailure, NodeManagedAcpWorkItemFailure, type NodeManagedAcpWorkItemPhase } from "./work-item-failure.js";
-import { onWorkStopped } from "./work-stop-notice.js";
+import { onWorkIdleExit, onWorkStopped } from "./work-stop-notice.js";
 import Anthropic from "@anthropic-ai/sdk";
 import {
   createClaimedEnvironmentWorkRunner,
@@ -370,6 +370,10 @@ export function createNodeManagedAcpWorkItemRunner(
             }, options.interruptGraceMs ?? 3_000);
             stopGrace.unref?.();
           });
+          // The control stream ended on OPENMA_WORK_IDLE_EXIT_MS: a clean
+          // completion that ends this Work rather than leaving it resident.
+          let idleExited = false;
+          const offIdleExit = onWorkIdleExit(() => { idleExited = true; });
           try {
             const boundary = await (await requestStartup("startup-boundary", {})).json() as {revision?: unknown};
             if (!Number.isSafeInteger(boundary.revision) || Number(boundary.revision) < 0) throw new Error("ACP startup boundary unavailable");
@@ -415,7 +419,10 @@ export function createNodeManagedAcpWorkItemRunner(
             workSignal.throwIfAborted();
             // Recovery-aware resident consumers never stop a whole Work from
             // one turn's receipt. Legacy explicit test harness path retained.
-            suppressFinallyStop = recoveryAware;
+            // An idle exit is the exception: no turn is open, so the Work ends
+            // (common's finally stops it) and the next input enqueues new Work.
+            suppressFinallyStop = recoveryAware && !idleExited;
+            if (idleExited) workItemDiagnostic("idle_exit", { sessionId, workId });
           } catch (error) {
             const failure = error instanceof NodeManagedAcpWorkItemFailure
               ? error : new NodeManagedAcpWorkItemFailure(
@@ -497,6 +504,7 @@ export function createNodeManagedAcpWorkItemRunner(
             throw failure;
           } finally {
             offWorkStopped();
+            offIdleExit();
             if (stopGrace !== undefined) clearTimeout(stopGrace);
           }
         },

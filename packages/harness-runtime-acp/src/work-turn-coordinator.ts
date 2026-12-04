@@ -5,6 +5,7 @@ import type { ManagedHarnessHttpScheduler, ManagedHarnessWireSession, RuntimeRes
 import { createWorkTurnFinalizer } from "./work-finalization-input-http.js";
 import { createWorkInputsHttpClient } from "./work-inputs-http.js";
 import { createWorkInputReader } from "./work-input-adapter.js";
+import { noticeWorkIdleExit } from "./work-stop-notice.js";
 import { createWorkOutputAdapter } from "./work-output-adapter.js";
 import { createWorkPermissionBridge, type WorkPermissionBridge, type WorkPermissionScope } from "./work-permission-bridge.js";
 import type { WorkControlChannel, WorkControlRuntime, WorkPermissionMode } from "./work-control-runtime.js";
@@ -24,6 +25,9 @@ interface WorkTurnCoordinatorOptions {
   fetch?: typeof globalThis.fetch;
   pollIntervalMs?: number;
   scheduler?: ManagedHarnessHttpScheduler;
+  /** OPENMA_WORK_IDLE_EXIT_MS: with no turn running for this long, end the
+   * control stream (dispose, complete) instead of staying resident. */
+  idleExitMs?: number;
   hasOutcomeEvaluator: boolean;
   onTurnAdmitted?(turnId: string): void;
   coreMcp?: {
@@ -66,6 +70,26 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
   let finalizationBlocked = false;
   let releaseFinalizationBlock: (() => void) | undefined;
   let finalizationBlock = Promise.resolve();
+  // Idle exit: turns dispatched and not yet complete; the timer runs only
+  // while there are none, and restarts on every command and completion.
+  const turnsInFlight = new Set<string>();
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let idleFired: (() => void) | undefined;
+  const armIdle = () => {
+    if (options.idleExitMs === undefined || idleFired === undefined) return;
+    if (idleTimer !== undefined) clearTimeout(idleTimer);
+    idleTimer = undefined;
+    if (turnsInFlight.size > 0) return;
+    const fire = idleFired;
+    idleTimer = setTimeout(() => { idleTimer = undefined; fire(); }, options.idleExitMs);
+    idleTimer.unref?.();
+  };
+  const disarmIdle = () => {
+    if (idleTimer !== undefined) clearTimeout(idleTimer);
+    idleTimer = undefined;
+    idleFired = undefined;
+    turnsInFlight.clear();
+  };
   // Keep cancelled-turn mappings until its output drains; clearing them at
   // interrupt would turn the pending native notification into a second tool.
   const priorPermissionBridges: WorkPermissionBridge[] = [];
@@ -346,9 +370,47 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
           const pending=await options.outputJournal?.read(journalOwner);
           if(pending){await deliver(pending);logInfo({op:"acp.output.recovered",session_id:input.scope.sessionId,work_id:input.scope.workId,claim_generation:connectionClaim.generation},"Recovered exact pending publication; no model or tool replay");}
 
-          for await (const command of channel.commands(signal)) {
-            if (command.type === "session.cancel" || command.type === "session.dispose") closePermissions();
-            yield command;
+          if (options.idleExitMs === undefined) {
+            for await (const command of channel.commands(signal)) {
+              if (command.type === "session.cancel" || command.type === "session.dispose") closePermissions();
+              yield command;
+            }
+            return;
+          }
+          // Race the next command against the idle timer. The channel's own
+          // signal is not aborted on idle: it also fences publication, and
+          // the dispose below still publishes. An input the pump read but this
+          // loop never yielded was not consumed (consumption is the dispatch
+          // gate's), so the next Work picks it up.
+          const IDLE = Symbol("idle");
+          const idle = new Promise<typeof IDLE>(resolve => { idleFired = () => resolve(IDLE); });
+          const iterator = channel.commands(signal)[Symbol.asyncIterator]();
+          let nextCommand: ReturnType<typeof iterator.next> | undefined;
+          try {
+            armIdle();
+            while (true) {
+              nextCommand ??= iterator.next();
+              const next = await Promise.race([nextCommand, idle]);
+              if (next === IDLE) {
+                if (signal.aborted) return;
+                logInfo({op:"acp.work.idle_exit",session_id:input.scope.sessionId,work_id:input.scope.workId,
+                  claim_generation:connectionClaim.generation,idle_ms:options.idleExitMs},"Work idle: ending the resident runner");
+                noticeWorkIdleExit();
+                closePermissions();
+                yield { type: "session.dispose", sessionId: input.scope.sessionId };
+                yield { type: "control.complete", workId: input.scope.workId };
+                return;
+              }
+              nextCommand = undefined;
+              if (next.done) return;
+              const command = next.value;
+              if (command.type === "session.prompt") turnsInFlight.add(command.turnId);
+              if (command.type === "session.cancel" || command.type === "session.dispose") closePermissions();
+              armIdle();
+              yield command;
+            }
+          } finally {
+            disarmIdle();
           }
         },
         async publish(event) {
@@ -366,6 +428,9 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
             throw error;
           }
           finally { completingTurnId = undefined; }
+          if (event.type === "session.complete" || (event.type === "session.error" && event.turnId !== undefined)) turnsInFlight.delete(event.turnId!);
+          else if (event.type === "session.error" || event.type === "session.disposed") turnsInFlight.clear();
+          if (event.type === "session.complete" || event.type === "session.error" || event.type === "session.disposed") armIdle();
           if (event.type === "session.disposed" || event.type === "session.error" ||
               (event.type === "session.complete" && event.turnId === callbackOwnerTurnId)) closePermissions();
           if (event.type === "session.complete" || event.type === "session.disposed") { await options.coreMcp?.clear(); priorPermissionBridges.length = 0; activeRootProof = undefined; emittedParentTools.clear(); readyChildLanes.clear(); }
@@ -403,6 +468,7 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
       try {
         await finalizer.publish(turnId);
         options.onTurnPublished?.(turnId);
+        armIdle();
       } finally {
         finalizationBlocked = false;
         releaseFinalizationBlock?.();
