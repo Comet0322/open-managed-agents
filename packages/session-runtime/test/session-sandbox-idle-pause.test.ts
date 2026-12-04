@@ -100,4 +100,35 @@ describe("Session sandbox idle pause", () => {
     // Already paused: a second fire is a no-op.
     expect(await h.sandbox.idlePause()).toBe("skipped");
   });
+
+  // A provider whose pause keeps only the workspace (the sandbox service frees
+  // the pod and snapshots one volume) wakes the sandbox without its marker.
+  const pausedThenWoken = async (opts: Parameters<typeof fakeSessionSandbox>[0]) => {
+    const h = fakeSessionSandbox({ pauseLosesMarker: true, ...opts });
+    await h.sandbox.exec("first");
+    await h.sandbox.endExecution();
+    h.setExecution(undefined);
+    h.advance(300_000);
+    expect(await h.sandbox.idlePause()).toBe("paused");
+    h.log.length = 0;
+    h.setExecution({ ...attempt, attemptId: "att_2" });
+    await h.sandbox.exec("again");
+    return h;
+  };
+
+  it("with pauseKeeps workspace, a woken paused sandbox without its marker is resumed: reused, never released", async () => {
+    const h = await pausedThenWoken({ pauseKeeps: "workspace" });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(h.log).toEqual(["attach:r1", "egress.attach", "exec:again"]);
+    expect(h.stored()).toMatchObject({ phase: "running", handle: { runtimeId: "r1" } });
+  });
+
+  it("without it, a missing marker still means a recycled sandbox: released and replaced, as before", async () => {
+    for (const pauseKeeps of [undefined, "everything"] as const) {
+      const h = await pausedThenWoken(pauseKeeps === undefined ? {} : { pauseKeeps });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(h.log).toContain("release:r1");
+      expect(h.stored()).not.toMatchObject({ handle: { runtimeId: "r1" } });
+    }
+  });
 });

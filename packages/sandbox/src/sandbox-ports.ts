@@ -56,6 +56,13 @@ export interface SandboxLifecyclePort<R> {
    * plan), never a plan API. `null` = no cap (Cloudflare). The core uses it
    * to pause → attach in a gap between tool calls before the cap. */
   readonly maxLifetimeMs: number | null;
+  /** What a pause keeps. `"everything"` (the default): the whole sandbox
+   * filesystem, so a sandbox woken by attach still has its generation
+   * marker. `"workspace"`: only the workspace (a pause that snapshots a
+   * volume and frees the machine): files outside it, the marker among them,
+   * are gone after a wake, and a woken paused sandbox without its marker is
+   * still this Session's sandbox, resumed, not a recycled one. */
+  readonly pauseKeeps?: "everything" | "workspace";
   /** Start a new sandbox from an environment snapshot or an image digest.
    * Providers that can only configure a firewall or mount storage at creation
    * do it here from `plan`. An environment snapshot in `plan.from` that no

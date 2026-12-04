@@ -125,6 +125,7 @@ export function fromV1SandboxProvider<R extends V1Runtime>(options: V1SandboxPro
     handle: "changes",
     /** v1 declares no continuous-run cap. */
     maxLifetimeMs: null,
+    pauseKeeps: options.provider.pauseKeeps?.(options.env) ?? "everything",
 
     async acquire(input) {
       input.signal.throwIfAborted();
