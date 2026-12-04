@@ -10,6 +10,7 @@ import type { EnvironmentWorkApplicationPort } from "@open-managed-agents/manage
 import { SqlSessionSource, SqlSessionEnvironmentSource } from "@open-managed-agents/managed-agents-adapters-sql";
 import { sessionExecutionPlacement } from "@open-managed-agents/domain/environment-work";
 import { parseInstalledHarnesses } from "@open-managed-agents/acp-runtime/installed-harnesses";
+import { workIdleExitMs } from "@open-managed-agents/acp-runtime/work-idle-exit";
 import { managedMcpProxyFromWorkEnvironment } from "@open-managed-agents/acp-runtime/sandbox-agent";
 import { clearEnvironmentWorkToken, environmentWorkSandboxTokenRef } from "@open-managed-agents/sandbox-gateway-sql";
 import { sandboxTokenSha256 } from "@open-managed-agents/sandbox-gateway";
@@ -44,6 +45,31 @@ function reservationReclaimMs(value: string | undefined): number {
   return ms;
 }
 
+/** After a runner ended its Work on OPENMA_WORK_IDLE_EXIT_MS: pause the
+ * Session's sandbox (snapshot, then the provider's pause), so it holds no pod
+ * until the next input's Work opens and resumes it. Skipped when the Session
+ * has live Work again (that Work opens the sandbox itself) or is archived
+ * (its release owns the sandbox). The core pauses only a running record. */
+export async function pauseIdleWorkSandbox(input: {
+  sql: SqlClient;
+  sessions: Pick<SqlSessionSource, "find">;
+  environments: Pick<SqlSessionEnvironmentSource, "find">;
+  sandboxes: Pick<NodeSessionSandboxes, "build">;
+  workspaceId: string;
+  environmentId: string;
+  sessionId: string;
+}): Promise<"paused" | "skipped"> {
+  const live = await input.sql.prepare(
+    "SELECT 1 AS live FROM managed_environment_work WHERE workspace_id = ? AND session_id = ? AND state IN ('queued', 'starting', 'active', 'stopping') LIMIT 1"
+  ).bind(input.workspaceId, input.sessionId).first<{ live: number }>();
+  if (live) return "skipped";
+  const session = await input.sessions.find({ workspaceId: input.workspaceId, sessionId: input.sessionId });
+  const environment = await input.environments.find({ workspaceId: input.workspaceId, environmentId: input.environmentId });
+  if (!session || session.archivedAt !== null || !environment || environment.archivedAt !== null) return "skipped";
+  // The core logs sandbox_idle_paused when it pauses.
+  return input.sandboxes.build({ workspaceId: input.workspaceId, session, environment }).idlePause();
+}
+
 /** Node installs the existing unacknowledged-Work dispatcher. SQL discovers
  * environments only; the application's atomic claim remains the sole scheduler
  * authority. Native launch owns no heartbeat and never ACKs on the host. */
@@ -70,16 +96,36 @@ export function createNodeEnvironmentWorkWorker(input: {
   )) throw new TypeError("A trusted E2B worker requires the fixed preinstalled command and argv");
   const origin = input.config.http.publicBaseUrl;
   const reclaimOlderThanMs = reservationReclaimMs(env.OPENMA_WORK_RESERVATION_RECLAIM_MS);
+  // Runners end their Work after this long idle; the host then pauses the
+  // Session's sandbox (below). Unset: runners stay resident, as upstream.
+  const idleExitMs = workIdleExitMs(env.OPENMA_WORK_IDLE_EXIT_MS);
   const controller = new AbortController();
   const workers = new Map<string, { worker: ManagedEnvironmentWorker; completed: Promise<void> }>();
   // Management handles only, never ownership/lease state. SQL remains authority.
-  type ManagedProcess = ManagementRpcState & ManagementRetirementState & { observation: Omit<WorkOperationObservation, "operation" | "status" | "durationMs">; slot: string; handle: SandboxManagedProcessHandle; current(): Promise<boolean>; renew?(): Promise<void>; renewal?: Promise<void>; takeover?: { authorize(): Promise<boolean> } };
+  type ManagedProcess = ManagementRpcState & ManagementRetirementState & { observation: Omit<WorkOperationObservation, "operation" | "status" | "durationMs">; slot: string; handle: SandboxManagedProcessHandle; current(): Promise<boolean>; renew?(): Promise<void>; renewal?: Promise<void>; takeover?: { authorize(): Promise<boolean> }; suspend?(): Promise<void> };
   const processes = new Map<string, ManagedProcess>();
   // A failed/unconfirmed retirement blocks a second native worker, while the
   // sandbox lookup/reconnect itself remains free to proceed through open().
   const cleanupBlocked = new Set<string>();
   /** Single-flight exact-handle retirements in progress (sweeper, takeover, stop). */
   const retiring = new Map<string, Promise<void>>();
+  /** Idle pauses in progress, awaited on stop. */
+  const suspending = new Set<Promise<void>>();
+  /** After a retired runner whose Work ended: pause the Session's sandbox
+   * when nothing else wants it (no live Work for the Session, no other
+   * process in its slot). Under the slot's handoff, so a dispatch for new
+   * input opens (and resumes) only after the pause settles. The core's
+   * idlePause itself refuses a record that is no longer running. */
+  function suspendAfterRetire(process: ManagedProcess, key: string): void {
+    if (process.suspend === undefined) return;
+    const suspend = process.suspend;
+    const pending = handoff(process.slot, async () => {
+      if (controller.signal.aborted || [...processes].some(([other, entry]) => other !== key && entry.slot === process.slot)) return;
+      await suspend();
+    }).catch(error => { if (!controller.signal.aborted) input.onError(error); });
+    suspending.add(pending);
+    void pending.finally(() => suspending.delete(pending));
+  }
   const diagnosticRuntimeId = (sandbox: { runtimeHandle?: () => { runtimeId: string } }) => {
     try { return sandbox.runtimeHandle?.().runtimeId; } catch { return undefined; }
   };
@@ -171,8 +217,10 @@ export function createNodeEnvironmentWorkWorker(input: {
     // dispatch currently owns is left to the next tick.
     await Promise.all([...processes].map(([key, process]) => (async () => {
       if (handoffs.has(process.slot) || processes.get(key) !== process) return;
-      if (!await processCall(process, "current", () => process.current())) await retire(key);
-      else await renew(process);
+      if (!await processCall(process, "current", () => process.current())) {
+        await retire(key);
+        suspendAfterRetire(process, key);
+      } else await renew(process);
     })().catch(error => { if (!controller.signal.aborted) input.onError(error); })));
     const rows = await input.sql.prepare(
       "SELECT DISTINCT workspace_id, environment_id FROM managed_environment_work WHERE state IN ('queued', 'starting', 'active')"
@@ -316,6 +364,7 @@ export function createNodeEnvironmentWorkWorker(input: {
                     OPENMA_WORKSPACE_ID: scope.workspaceId, OPENMA_SANDBOX_TOKEN: token,
                     OPENMA_HARNESS_ID: harness.id, OPENMA_HARNESS_VERSION: harness.version,
                     OPENMA_ACP_HARNESSES: launchInventory,
+                    ...(idleExitMs === undefined ? {} : { OPENMA_WORK_IDLE_EXIT_MS: String(idleExitMs) }),
                   } };
                   let handle: SandboxManagedProcessHandle;
                   try { handle = await observed("native-start", () => sandbox.startManagedProcess(spec)); }
@@ -344,7 +393,9 @@ export function createNodeEnvironmentWorkWorker(input: {
                     if (controller.signal.aborted || !await current()) throw new Error("Work claim lost before replacement launch");
                     handle = await observed("native-start", () => sandbox.startManagedProcess(spec));
                   }
-                  processes.set(JSON.stringify([scope.workspaceId, work.id, generation]), { observation: { ...delivery, generation, runtimeId: diagnosticRuntimeId(sandbox) }, slot, handle, current: owned, renew: () => sandbox.renewActivityTimeout() });
+                  const suspend = idleExitMs === undefined ? undefined
+                    : async () => { await observed("idle-pause", () => pauseIdleWorkSandbox({ sql: input.sql, sessions, environments, sandboxes: input.sandboxes, ...scope, sessionId: delivery.sessionId })); };
+                  processes.set(JSON.stringify([scope.workspaceId, work.id, generation]), { observation: { ...delivery, generation, runtimeId: diagnosticRuntimeId(sandbox) }, slot, handle, current: owned, renew: () => sandbox.renewActivityTimeout(), ...(suspend === undefined ? {} : { suspend }) });
                 });
               });
             },
@@ -375,6 +426,7 @@ export function createNodeEnvironmentWorkWorker(input: {
       await draining;
       await Promise.all([...workers.values()].map(worker => worker.completed));
       workers.clear();
+      await Promise.all([...suspending]);
       await Promise.all([...processes].map(([key, process]) => handoff(process.slot, () => retire(key)).catch(error => input.onError(error))));
     },
   };
