@@ -36,6 +36,15 @@ export function buildWorkInputRoutes(dependencies:{
     // The Work was stopped (an accepted user.interrupt): say so, read nothing.
     if(claim.stopping===true)return respond({type:"stopped"},200);
     result=await (await dependencies.applicationFor(claim)).read({claim,cursor:value.cursor as string|null,limit:Number(value.limit)});
+    // The Work can stop between the authentication above and the read's own
+    // fence (an interrupt accepted in that window): the read is rejected,
+    // and the runner, which acts only on `stopped`, would miss the stop.
+    // Ask the credential again; a stopping Work (same lease and generation
+    // checks) gets the same answer as above.
+    if(result.type==="rejected"){
+     const again=await dependencies.authenticate(token,"POST","/v1/oma/sessions/"+encodeURIComponent(sessionId)+"/"+action);
+     if(again?.stopping===true&&again.sessionId===sessionId&&again.workId===claim.workId&&again.generation===claim.generation)return respond({type:"stopped"},200);
+    }
    }else {
     if(claim.stopping===true)return respond({error:"Work credential required"},401);
     if(Object.keys(value).some(k=>!["inputId","turnId","expectedDocument","boundary","consumingTurnId","rootInputId","expectedRootDocument"].includes(k))||
