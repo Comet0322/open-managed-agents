@@ -99,9 +99,12 @@ export async function pauseIdleWorkSandbox(input: {
   idleExitMs: number;
   now?: number;
 }): Promise<IdlePauseOutcome> {
+  // A stopping Work is live only while its lease holds (a runner may still
+  // be finishing its turn); one past its lease has no runner left. An
+  // interrupted Work stays stopping after its runner settled and went.
   const live = await input.sql.prepare(
-    "SELECT 1 AS live FROM managed_environment_work WHERE workspace_id = ? AND session_id = ? AND state IN ('queued', 'starting', 'active', 'stopping') LIMIT 1"
-  ).bind(input.workspaceId, input.sessionId).first<{ live: number }>();
+    "SELECT 1 AS live FROM managed_environment_work WHERE workspace_id = ? AND session_id = ? AND (state IN ('queued', 'starting', 'active') OR (state = 'stopping' AND claim_at + heartbeat_ttl_seconds * 1000 > ?)) LIMIT 1"
+  ).bind(input.workspaceId, input.sessionId, input.now ?? Date.now()).first<{ live: number }>();
   if (live) return "skipped";
   const last = await input.sql.prepare(
     "SELECT MAX(processed_at) AS last FROM managed_session_events WHERE workspace_id = ? AND session_id = ?"
