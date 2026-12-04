@@ -48,3 +48,25 @@ it("answers a stopping Work's read with stopped, reading nothing, and refuses it
  expect((await send("inputs-consume",{inputId:"i",turnId:"i",expectedDocument:"{}",boundary:"before_dispatch"})).status).toBe(401);
  expect(calls).toEqual([]);
 });
+
+it("a read that races the Work's stop (rejected by the read's own fence) answers stopped, so the runner still sees the interrupt",async()=>{
+ let stopped=false;const calls:unknown[]=[];
+ const routes=buildWorkInputRoutes({authenticate:async()=>stopped?{...claim,stopping:true}:claim,applicationFor:async()=>({
+  // An interrupt is accepted between the authentication and the read.
+  read:async input=>{calls.push(input);stopped=true;return {type:"rejected"};},
+  consume:async ()=>({type:"rejected"}),
+ })});
+ const read=await routes.request("/s/inputs-read",{method:"POST",headers:{authorization:"Bearer work","content-type":"application/json"},body:JSON.stringify({cursor:null,limit:2})});
+ expect(read.status).toBe(200);expect(await read.json()).toEqual({type:"stopped"});
+ expect(calls).toHaveLength(1);
+});
+it("a rejected read of a Work that did not stop (or another Work now) stays a 409",async()=>{
+ for(const after of [claim,{...claim,stopping:true as const,generation:2},null]){
+  let first=true;
+  const routes=buildWorkInputRoutes({authenticate:async()=>{if(first){first=false;return claim;}return after;},applicationFor:async()=>({
+   read:async ()=>({type:"rejected"}),consume:async ()=>({type:"rejected"}),
+  })});
+  const read=await routes.request("/s/inputs-read",{method:"POST",headers:{authorization:"Bearer work","content-type":"application/json"},body:JSON.stringify({cursor:null,limit:2})});
+  expect(read.status).toBe(409);
+ }
+});
