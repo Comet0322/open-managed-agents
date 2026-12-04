@@ -83,6 +83,10 @@ function reservationReclaimMs(value: string | undefined): number {
  * input. Skipped too when the Session has live Work again (that Work opens
  * the sandbox itself) or is archived (its release owns the sandbox). The core
  * pauses only a running record. */
+/** paused, skipped, or ask again in inMs (the Session not yet quiet for
+ * the idle window). */
+export type IdlePauseOutcome = "paused" | "skipped" | { type: "later"; inMs: number };
+
 export async function pauseIdleWorkSandbox(input: {
   sql: SqlClient;
   sessions: Pick<SqlSessionSource, "find">;
@@ -94,7 +98,7 @@ export async function pauseIdleWorkSandbox(input: {
   /** OPENMA_WORK_IDLE_EXIT_MS. */
   idleExitMs: number;
   now?: number;
-}): Promise<"paused" | "skipped"> {
+}): Promise<IdlePauseOutcome> {
   const live = await input.sql.prepare(
     "SELECT 1 AS live FROM managed_environment_work WHERE workspace_id = ? AND session_id = ? AND state IN ('queued', 'starting', 'active', 'stopping') LIMIT 1"
   ).bind(input.workspaceId, input.sessionId).first<{ live: number }>();
@@ -103,7 +107,12 @@ export async function pauseIdleWorkSandbox(input: {
     "SELECT MAX(processed_at) AS last FROM managed_session_events WHERE workspace_id = ? AND session_id = ?"
   ).bind(input.workspaceId, input.sessionId).first<{ last: number | string | null }>();
   const lastAt = last?.last == null ? Number.NaN : Number(last.last);
-  if (!Number.isFinite(lastAt) || (input.now ?? Date.now()) - lastAt < input.idleExitMs * 0.8) return "skipped";
+  if (!Number.isFinite(lastAt)) return "skipped";
+  const quietFor = (input.now ?? Date.now()) - lastAt;
+  // Ended right after activity (an interrupt, a failure): not now, but once
+  // the Session has been quiet for the idle window, no runner being left to
+  // exit on idle.
+  if (quietFor < input.idleExitMs * 0.8) return { type: "later", inMs: Math.max(1_000, input.idleExitMs - quietFor) };
   const session = await input.sessions.find({ workspaceId: input.workspaceId, sessionId: input.sessionId });
   const environment = await input.environments.find({ workspaceId: input.workspaceId, environmentId: input.environmentId });
   if (!session || session.archivedAt !== null || !environment || environment.archivedAt !== null) return "skipped";
@@ -144,7 +153,7 @@ export function createNodeEnvironmentWorkWorker(input: {
   const controller = new AbortController();
   const workers = new Map<string, { worker: ManagedEnvironmentWorker; completed: Promise<void> }>();
   // Management handles only, never ownership/lease state. SQL remains authority.
-  type ManagedProcess = ManagementRpcState & ManagementRetirementState & { observation: Omit<WorkOperationObservation, "operation" | "status" | "durationMs">; slot: string; handle: SandboxManagedProcessHandle; current(): Promise<boolean>; renew?(): Promise<void>; renewal?: Promise<void>; takeover?: { authorize(): Promise<boolean> }; suspend?(): Promise<void> };
+  type ManagedProcess = ManagementRpcState & ManagementRetirementState & { observation: Omit<WorkOperationObservation, "operation" | "status" | "durationMs">; slot: string; handle: SandboxManagedProcessHandle; current(): Promise<boolean>; renew?(): Promise<void>; renewal?: Promise<void>; takeover?: { authorize(): Promise<boolean> }; suspend?(): Promise<IdlePauseOutcome> };
   const processes = new Map<string, ManagedProcess>();
   // A failed/unconfirmed retirement blocks a second native worker, while the
   // sandbox lookup/reconnect itself remains free to proceed through open().
@@ -163,11 +172,20 @@ export function createNodeEnvironmentWorkWorker(input: {
     const suspend = process.suspend;
     const pending = handoff(process.slot, async () => {
       if (controller.signal.aborted || [...processes].some(([other, entry]) => other !== key && entry.slot === process.slot)) return;
-      await suspend();
+      const outcome = await suspend();
+      // Not quiet long enough yet (the Work ended right after activity): ask
+      // again once the idle window has passed. New Work by then makes it a skip.
+      if (typeof outcome === "object" && !controller.signal.aborted) {
+        const timer = setTimeout(() => { pauseLater.delete(timer); suspendAfterRetire(process, key); }, outcome.inMs);
+        timer.unref?.();
+        pauseLater.add(timer);
+      }
     }).catch(error => { if (!controller.signal.aborted) input.onError(error); });
     suspending.add(pending);
     void pending.finally(() => suspending.delete(pending));
   }
+  /** Deferred idle pauses, cleared on stop. */
+  const pauseLater = new Set<ReturnType<typeof setTimeout>>();
   const diagnosticRuntimeId = (sandbox: { runtimeHandle?: () => { runtimeId: string } }) => {
     try { return sandbox.runtimeHandle?.().runtimeId; } catch { return undefined; }
   };
@@ -438,7 +456,7 @@ export function createNodeEnvironmentWorkWorker(input: {
                     handle = await observed("native-start", () => sandbox.startManagedProcess(spec));
                   }
                   const suspend = idleExitMs === undefined ? undefined
-                    : async () => { await observed("idle-pause", () => pauseIdleWorkSandbox({ sql: input.sql, sessions, environments, sandboxes: input.sandboxes, ...scope, sessionId: delivery.sessionId, idleExitMs })); };
+                    : () => observed("idle-pause", () => pauseIdleWorkSandbox({ sql: input.sql, sessions, environments, sandboxes: input.sandboxes, ...scope, sessionId: delivery.sessionId, idleExitMs }));
                   processes.set(JSON.stringify([scope.workspaceId, work.id, generation]), { observation: { ...delivery, generation, runtimeId: diagnosticRuntimeId(sandbox) }, slot, handle, current: owned, renew: () => sandbox.renewActivityTimeout(), ...(suspend === undefined ? {} : { suspend }) });
                 });
               });
@@ -470,6 +488,8 @@ export function createNodeEnvironmentWorkWorker(input: {
       await draining;
       await Promise.all([...workers.values()].map(worker => worker.completed));
       workers.clear();
+      for (const timer of pauseLater) clearTimeout(timer);
+      pauseLater.clear();
       await Promise.all([...suspending]);
       await Promise.all([...processes].map(([key, process]) => handoff(process.slot, () => retire(key)).catch(error => input.onError(error))));
     },
