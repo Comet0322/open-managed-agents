@@ -30,7 +30,7 @@ function fixture(turn: "none" | "completes-in-grace") {
     interruptGraceMs: 100,
     heartbeatIntervalMs: 20,
     recovery: { resolveTurn: async () => "turn" },
-    supervisorFactory: observer => { hooks = observer; return { serve: async () => {}, resolveHarness: async () => ({ start: async (input: { signal: AbortSignal }) => {
+    supervisorFactory: (observer: { admitted(id: string): void; published(id: string): void }) => { hooks = observer; return { serve: async () => {}, resolveHarness: async () => ({ start: async (input: { signal: AbortSignal }) => {
       effects.push("start");
       const completed = new Promise<{ exitCode: number }>(resolve => input.signal.addEventListener("abort", () => resolve({ exitCode: 0 }), { once: true }));
       setTimeout(() => {
