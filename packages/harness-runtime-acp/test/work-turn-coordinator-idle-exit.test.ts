@@ -77,6 +77,23 @@ describe("Work idle exit (OPENMA_WORK_IDLE_EXIT_MS)", () => {
     off();
   });
 
+  it("an idle exit leaves the Session idle: its dispose is not published as the Session ending", async () => {
+    const { fake, channel, signal } = connect(60_000);
+    const iterator = channel.commands(signal)[Symbol.asyncIterator]();
+    const done = take(iterator, 2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await done).toMatchObject([{ type: "session.dispose" }, { type: "control.complete" }]);
+    // The harness answers the dispose as it always does.
+    await channel.publish({ type: "session.disposed", sessionId: "sess" } as never);
+    expect(fake.published).toEqual([]);
+  });
+
+  it("an ordinary dispose (the Session ending) is still published", async () => {
+    const { fake, channel } = connect(60_000);
+    await channel.publish({ type: "session.disposed", sessionId: "sess" } as never);
+    expect(fake.published).toEqual([{ type: "session.disposed", sessionId: "sess" }]);
+  });
+
   it("never exits while a turn runs, and counts the window from its completion", async () => {
     const { fake, channel, signal } = connect(60_000);
     const iterator = channel.commands(signal)[Symbol.asyncIterator]();

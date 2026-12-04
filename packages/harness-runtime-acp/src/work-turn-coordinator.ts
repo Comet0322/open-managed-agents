@@ -75,6 +75,9 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
   const turnsInFlight = new Set<string>();
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let idleFired: (() => void) | undefined;
+  // Set once the runner ends on idle: the dispose that follows is this
+  // runner leaving, not the Session ending.
+  let idleExiting = false;
   const armIdle = () => {
     if (options.idleExitMs === undefined || idleFired === undefined) return;
     if (idleTimer !== undefined) clearTimeout(idleTimer);
@@ -395,6 +398,7 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
                 if (signal.aborted) return;
                 logInfo({op:"acp.work.idle_exit",session_id:input.scope.sessionId,work_id:input.scope.workId,
                   claim_generation:connectionClaim.generation,idle_ms:options.idleExitMs},"Work idle: ending the resident runner");
+                idleExiting = true;
                 noticeWorkIdleExit();
                 closePermissions();
                 yield { type: "session.dispose", sessionId: input.scope.sessionId };
@@ -420,6 +424,15 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
           if (event.type === "session.complete") logInfo({op:"acp.terminal.publish_requested",session_id:input.scope.sessionId,
             work_id:input.scope.workId,claim_generation:connectionClaim.generation,turn_id:event.turnId},
             "Native terminal publication requested");
+          // An idle exit disposes the native session only to end this runner:
+          // published, session.disposed would read as the Session
+          // terminated. The Session stays idle; the next input starts a new
+          // runner on it.
+          if (idleExiting && event.type === "session.disposed") {
+            turnsInFlight.clear();
+            await options.coreMcp?.clear(); priorPermissionBridges.length = 0;
+            return;
+          }
           try { await channel.publish(event); }
           catch (error) {
             if (event.type === "session.complete") logWarn({op:"acp.terminal.publish_failed",session_id:input.scope.sessionId,
