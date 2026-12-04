@@ -1,10 +1,11 @@
 diff --git a/dist/acp-runtime/spawners/node.js b/dist/acp-runtime/spawners/node.js
-index 3e4fb39..406fa3f 100644
+index 3e4fb39..f4215c8 100644
 --- a/dist/acp-runtime/spawners/node.js
 +++ b/dist/acp-runtime/spawners/node.js
-@@ -1,9 +1,57 @@
+@@ -1,9 +1,141 @@
  import { spawn as nodeSpawn } from "node:child_process";
 +import { readdirSync, readFileSync } from "node:fs";
++import { randomUUID } from "node:crypto";
  const activeChildren = new Set();
  let cleanupHandlersInstalled = false;
 +// OMA fork: an agent's tools may run in sessions of their own (setsid), which
@@ -43,6 +44,89 @@ index 3e4fb39..406fa3f 100644
 +    }
 +    return found;
 +}
++// OMA fork: a process by pid and start time (field 22 of /proc/<pid>/stat),
++// so a pid reused by an unrelated process is never signalled. Null when gone
++// or a zombie (already dead, waiting to be reaped).
++function procStart(pid) {
++    let stat;
++    try {
++        stat = readFileSync(`/proc/${pid}/stat`, "utf8");
++    }
++    catch {
++        return null;
++    }
++    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
++    if (fields[0] === "Z" || fields[0] === "X")
++        return null;
++    return fields[19] ?? null;
++}
++function snapshotTree(rootPid, into = new Map()) {
++    for (const pid of descendantPids(rootPid)) {
++        const start = procStart(pid);
++        if (start !== null)
++            into.set(pid, start);
++    }
++    return into;
++}
++// OMA fork: every process that inherited this agent's tree marker, however
++// it was reparented (setsid, `cmd &` after its shell exited). A process
++// that rewrote its whole environment escapes; nothing else does.
++const TREE_MARKER = "OPENMA_PROCESS_TREE";
++function markedProcesses(token, into = new Map()) {
++    let entries;
++    try {
++        entries = readdirSync("/proc");
++    }
++    catch {
++        return into;
++    }
++    const needle = Buffer.from(`${TREE_MARKER}=${token}\0`);
++    for (const name of entries) {
++        if (!/^\d+$/.test(name) || Number(name) === process.pid)
++            continue;
++        let environ;
++        try {
++            environ = readFileSync(`/proc/${name}/environ`);
++        }
++        catch {
++            continue;
++        }
++        if (environ.indexOf(needle) === -1)
++            continue;
++        const start = procStart(Number(name));
++        if (start !== null)
++            into.set(Number(name), start);
++    }
++    return into;
++}
++function signalSnapshot(snapshot, signal) {
++    for (const [pid, start] of snapshot) {
++        if (procStart(pid) !== start)
++            continue;
++        try {
++            process.kill(pid, signal);
++        }
++        catch {
++            // Gone already.
++        }
++    }
++}
++function snapshotAlive(snapshot) {
++    for (const [pid, start] of snapshot) {
++        if (procStart(pid) === start)
++            return true;
++    }
++    return false;
++}
++async function waitFor(condition, timeoutMs) {
++    const deadline = Date.now() + timeoutMs;
++    while (!condition()) {
++        if (Date.now() >= deadline)
++            return false;
++        await new Promise((resolve) => setTimeout(resolve, 50));
++    }
++    return true;
++}
  function killProcessTree(child, signal, detached) {
      if (child.exitCode !== null || child.signalCode !== null)
          return;
@@ -60,7 +144,15 @@ index 3e4fb39..406fa3f 100644
      if (detached && child.pid !== undefined) {
          try {
              process.kill(-child.pid, signal);
-@@ -82,6 +130,11 @@ export class NodeSpawner {
+@@ -76,12 +208,19 @@ export class NodeSpawner {
+         // POSIX: a new session makes the child the leader of its own group, so
+         // kill and host shutdown can signal grandchildren instead of orphaning them.
+         const detached = process.platform !== "win32";
++        const tree = randomUUID();
++        env[TREE_MARKER] = tree;
+         const child = nodeSpawn(spec.command, spec.args ?? [], {
+             env,
+             cwd: spec.cwd,
              stdio: ["pipe", "pipe", "pipe"],
              detached,
          });
@@ -72,7 +164,43 @@ index 3e4fb39..406fa3f 100644
          if (spec.onDiagnosticLine) {
              let buffer = "";
              child.stderr.setEncoding("utf8");
-@@ -214,7 +267,12 @@ function nodeWritableToWeb(stream) {
+@@ -128,13 +267,31 @@ export class NodeSpawner {
+             child.once("spawn", onSpawn);
+             child.once("error", onError);
+         });
++        // OMA fork: the whole tree is snapshotted first, by pid and start
++        // time: the agent's descendants and every process carrying its tree
++        // marker (setsid sessions, orphaned background jobs). The snapshot is
++        // signalled, and after the grace every snapshotted process still alive
++        // is killed, whether or not the agent itself exited.
+         const kill = async (signal = "SIGTERM") => {
+-            if (child.exitCode !== null || child.signalCode !== null)
++            const running = () => child.exitCode === null && child.signalCode === null;
++            const targets = new Map();
++            if (process.platform === "linux") {
++                if (child.pid !== undefined && running())
++                    snapshotTree(child.pid, targets);
++                markedProcesses(tree, targets);
++            }
++            if (!running() && !snapshotAlive(targets))
+                 return;
+-            killProcessTree(child, signal, detached);
+-            if (await waitForChildExit(exited, 2_000))
++            signalSnapshot(targets, signal);
++            if (running())
++                killProcessTree(child, signal, detached);
++            if (signal === "SIGKILL") {
++                await waitForChildExit(exited, 2_000);
+                 return;
+-            if (signal !== "SIGKILL") {
++            }
++            await waitFor(() => !running() && !snapshotAlive(targets), 2_000);
++            signalSnapshot(targets, "SIGKILL");
++            if (running()) {
+                 killProcessTree(child, "SIGKILL", detached);
+                 await waitForChildExit(exited, 2_000);
+             }
+@@ -214,7 +371,12 @@ function nodeWritableToWeb(stream) {
              if (stream.destroyed || stream.writableEnded)
                  return;
              return new Promise((resolve, reject) => {
