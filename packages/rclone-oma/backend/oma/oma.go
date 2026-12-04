@@ -26,11 +26,11 @@ import (
 )
 
 const (
-	backendName = "oma"
-	tokenEnv    = "OPENMA_SANDBOX_TOKEN"
-	endpointEnv = "OMA_GATEWAY_ENDPOINT"
-	sessionEnv  = "OMA_SESSION_ID"
-	objectsPath = "/v1/oma/storage/sessions"
+	backendName   = "oma"
+	ticketEnvName = "OPENMA_SANDBOX_TOKEN"
+	endpointEnv   = "OMA_GATEWAY_ENDPOINT"
+	sessionEnv    = "OMA_SESSION_ID"
+	objectsPath   = "/v1/oma/storage/sessions"
 )
 
 func init() {
@@ -68,7 +68,7 @@ type Fs struct {
 	root     string
 	session  string
 	endpoint string
-	token    string
+	ticket   string
 	client   *http.Client
 	features *fs.Features
 }
@@ -129,8 +129,8 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("oma: gateway endpoint must not include a query or fragment")
 	}
-	token := os.Getenv(tokenEnv)
-	if token == "" {
+	ticket := os.Getenv(ticketEnvName)
+	if ticket == "" {
 		return nil, errors.New("oma: OPENMA_SANDBOX_TOKEN is required")
 	}
 	session := opt.Session
@@ -157,7 +157,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		root:     root,
 		session:  session,
 		endpoint: endpoint,
-		token:    token,
+		ticket:   ticket,
 		client:   client,
 		features: (&fs.Features{CanHaveEmptyDirectories: true, NoMultiThreading: true}).Fill(ctx, nil),
 	}
@@ -406,7 +406,7 @@ func (f *Fs) statusError(response *http.Response) error {
 }
 
 func (f *Fs) authorize(request *http.Request) {
-	request.Header.Set("Authorization", "Bearer "+f.token)
+	request.Header.Set("Authorization", "Bearer "+f.ticket)
 	request.Header.Set("X-OMA-Storage-Protocol", "1")
 }
 

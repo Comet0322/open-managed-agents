@@ -13,7 +13,7 @@ import (
 )
 
 func TestRemoteUsesSessionTokenAndStreamsObjects(t *testing.T) {
-	t.Setenv(tokenEnv, "oma_sbx_test")
+	t.Setenv(ticketEnvName, "oma_sbx_test")
 	t.Setenv(sessionEnv, "sess")
 	var putBody string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -74,7 +74,7 @@ func TestRemoteUsesSessionTokenAndStreamsObjects(t *testing.T) {
 }
 
 func TestRemotePreservesSingleRangeOpenOption(t *testing.T) {
-	t.Setenv(tokenEnv, "oma_sbx_test")
+	t.Setenv(ticketEnvName, "oma_sbx_test")
 	t.Setenv(sessionEnv, "sess")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Range"); got != "bytes=2-4" {
@@ -107,16 +107,16 @@ func TestRemotePreservesSingleRangeOpenOption(t *testing.T) {
 }
 
 func TestNewFsRequiresSessionToken(t *testing.T) {
-	t.Setenv(tokenEnv, "")
+	t.Setenv(ticketEnvName, "")
 	t.Setenv(endpointEnv, "https://control.example")
 	t.Setenv(sessionEnv, "sess")
-	if _, err := NewFs(context.Background(), "test", "memory/store", configmap.Simple{}); err == nil || !strings.Contains(err.Error(), tokenEnv) {
+	if _, err := NewFs(context.Background(), "test", "memory/store", configmap.Simple{}); err == nil || !strings.Contains(err.Error(), ticketEnvName) {
 		t.Fatalf("error = %v", err)
 	}
 }
 
 func TestNewFsRequiresHTTPGateway(t *testing.T) {
-	t.Setenv(tokenEnv, "oma_sbx_test")
+	t.Setenv(ticketEnvName, "oma_sbx_test")
 	t.Setenv(sessionEnv, "sess")
 	if _, err := NewFs(context.Background(), "test", "memory/store", configmap.Simple{"endpoint": "ftp://control.example"}); err == nil || !strings.Contains(err.Error(), "HTTP(S)") {
 		t.Fatalf("error = %v", err)
@@ -127,7 +127,7 @@ func TestNewFsRequiresHTTPGateway(t *testing.T) {
 }
 
 func TestDirectoryOperationsRejectTraversal(t *testing.T) {
-	t.Setenv(tokenEnv, "oma_sbx_test")
+	t.Setenv(ticketEnvName, "oma_sbx_test")
 	t.Setenv(sessionEnv, "sess")
 	remote, err := NewFs(context.Background(), "test", "memory/store", configmap.Simple{"endpoint": "https://control.example"})
 	if err != nil {
@@ -142,7 +142,7 @@ func TestDirectoryOperationsRejectTraversal(t *testing.T) {
 }
 
 func TestSkillRootCanNameAFileOrDirectory(t *testing.T) {
-	t.Setenv(tokenEnv, "oma_sbx_test")
+	t.Setenv(ticketEnvName, "oma_sbx_test")
 	t.Setenv(sessionEnv, "sess")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		const base = "/v1/oma/storage/sessions/sess/objects/skills/demo/v1/docs"
