@@ -32,13 +32,16 @@ function fixture(input: { live?: boolean; archived?: boolean; environmentArchive
 }
 
 describe("pause after an idle Work exit", () => {
-  it("only after an idle exit: a Work that ended seconds after the Session's last event keeps its sandbox", async () => {
-    // An interrupt or a failure ends the Work right after its last event.
-    for (const lastEventAt of [NOW - 3_000, NOW - IDLE_EXIT_MS * 0.5, null]) {
+  it("only after an idle exit: a Work that ended seconds after the Session's last event keeps its sandbox until the Session has been quiet for the window", async () => {
+    // An interrupt or a failure ends the Work right after its last event:
+    // not now, but once the idle window has passed since that event.
+    for (const [lastEventAt, inMs] of [[NOW - 3_000, IDLE_EXIT_MS - 3_000], [NOW - IDLE_EXIT_MS * 0.5, IDLE_EXIT_MS * 0.5]] as const) {
       const f = fixture({ lastEventAt });
-      expect(await f.pause()).toBe("skipped");
+      expect(await f.pause()).toEqual({ type: "later", inMs });
       expect(f.built).toEqual([]);
     }
+    const none = fixture({ lastEventAt: null });
+    expect(await none.pause()).toBe("skipped");
     // Quiet for (most of) the idle window: the runner left on idle.
     const quiet = fixture({ lastEventAt: NOW - IDLE_EXIT_MS * 0.8 });
     expect(await quiet.pause()).toBe("paused");
