@@ -138,7 +138,16 @@ async function start<R>(state: LiveSessionSandbox<R>): Promise<OpenSandbox<R>> {
         const result = await ports.sandbox.attach({ scope, handle: recorded, signal });
         span.setAttribute("sandbox.alive", result !== "gone"); return result;
       }));
-      const marker = opened === "gone" ? null : await traceSessionSandbox(state, "liveness", async () => readMarker(state.options.executor((opened as Acquired<R>).runtime)));
+      let marker = opened === "gone" ? null : await traceSessionSandbox(state, "liveness", async () => readMarker(state.options.executor((opened as Acquired<R>).runtime)));
+      // A provider whose pause keeps only the workspace drops the marker with
+      // everything else outside it: this Session's own paused sandbox, woken
+      // by the attach, comes back without it. That is a resume, not a recycled
+      // sandbox: keep it under a new generation (its marker is written below).
+      if (marker === null && opened !== "gone" && record.phase === "paused" && ports.sandbox.pauseKeeps === "workspace") {
+        marker = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
+        await writeMarker(state.options.executor(opened.runtime), marker);
+        state.options.info?.(`sandbox_resumed_without_marker runtime=${recorded.runtimeId}`);
+      }
       if (marker === null) {
         opened = "gone";
         // Reconnect is lookup only: found → attach, not found → unavailable,

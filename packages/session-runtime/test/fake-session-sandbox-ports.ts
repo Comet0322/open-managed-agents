@@ -38,6 +38,10 @@ export function fakeSessionSandbox(opts: {
   resumable?: string[];
   /** Runtime ids whose provider release is logged but never settles (a dead provider that does not fail fast). */
   releaseHangs?: string[];
+  /** The lifecycle's declared pauseKeeps (omitted: not declared). */
+  pauseKeeps?: "everything" | "workspace";
+  /** The pause drops everything outside the workspace, the marker with it. */
+  pauseLosesMarker?: boolean;
 } = {}) {
   const log: string[] = [];
   const fences: unknown[] = [];
@@ -76,6 +80,7 @@ export function fakeSessionSandbox(opts: {
     sandbox: {
       handle: opts.handle ?? "changes",
       maxLifetimeMs: null,
+      ...(opts.pauseKeeps === undefined ? {} : { pauseKeeps: opts.pauseKeeps }),
       async attach({ handle }: { handle: { runtimeId: string } }) {
         log.push(`attach:${handle.runtimeId}`);
         const error = attachErrors.shift();
@@ -94,7 +99,11 @@ export function fakeSessionSandbox(opts: {
         log.push("acquire");
         return { runtime: {}, handle: { provider: "fake", runtimeId: `r${acquired}` } };
       },
-      async pause({ handle }: { handle: { runtimeId: string } }) { log.push("pause"); return { provider: "fake", ref: `ref-${handle.runtimeId}` }; },
+      async pause({ handle }: { handle: { runtimeId: string } }) {
+        log.push("pause");
+        if (opts.pauseLosesMarker === true) marker = null;
+        return { provider: "fake", ref: `ref-${handle.runtimeId}` };
+      },
       async release({ handle }: { handle: { runtimeId: string } }) {
         log.push(`release:${handle.runtimeId}`);
         if (opts.releaseHangs?.includes(handle.runtimeId)) await new Promise<never>(() => {});

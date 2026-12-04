@@ -122,6 +122,19 @@ function positive(value: string | undefined, fallback: number, name: string, min
   return n;
 }
 
+/** OPENSANDBOX_PAUSE_KEEPS: what the server's pause keeps. Unset or
+ * "everything": the whole sandbox (OpenSandbox's own backends commit or
+ * freeze it). "workspace": only the snapshotted volume, as a server that
+ * frees the pod on pause does (the sandbox service, whose oma runtime keeps
+ * /workspace); OMA then treats its woken paused sandbox, missing the files
+ * outside the workspace, as resumed rather than recycled. */
+export function pauseKeepsFrom(env: SandboxFactoryEnv): "everything" | "workspace" {
+  const value = env.OPENSANDBOX_PAUSE_KEEPS?.trim();
+  if (value === undefined || value === "" || value === "everything") return "everything";
+  if (value === "workspace") return "workspace";
+  throw new Error("OPENSANDBOX_PAUSE_KEEPS must be everything or workspace");
+}
+
 export function optionsFromEnvironment(env: SandboxFactoryEnv): OpenSandboxOptions {
   const domain = env.OPENSANDBOX_DOMAIN ?? "localhost:8080";
   const protocol = env.OPENSANDBOX_PROTOCOL ?? "http";
@@ -133,6 +146,7 @@ export function optionsFromEnvironment(env: SandboxFactoryEnv): OpenSandboxOptio
     throw new Error("OPENSANDBOX_DOMAIN must be a server host[:port] without credentials, path, query or fragment");
   }
   const suspendKind = suspendKindFrom(env);
+  pauseKeepsFrom(env);
   const templateId = env.OPENSANDBOX_TEMPLATE_ID?.trim();
   if (templateId !== undefined && !templateId) throw new Error("OPENSANDBOX_TEMPLATE_ID must not be empty");
   if (templateId !== undefined && env.OPENSANDBOX_RUNTIME !== "fast") {
@@ -517,6 +531,7 @@ async function allocate(
 
 export const sandboxProvider: SandboxProviderPort<OpenSandbox> = {
   create: (ctx, env) => allocate(ctx, env),
+  pauseKeeps: env => pauseKeepsFrom(env),
   async resume(handle, _ctx, env) {
     if (handle.provider !== "opensandbox" || !handle.runtimeId) throw new Error("Incompatible OpenSandbox runtime handle");
     const options = optionsFromEnvironment(env);
