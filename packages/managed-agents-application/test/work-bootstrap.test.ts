@@ -75,3 +75,18 @@ it.each(["same-work","wrong-target","wrong-lane","before-root","missing-claim"])
  const interrupt=row("interrupt",mode==="before-root"?1:4,{type:"user.interrupt",environmentWorkId:mode==="wrong-target"?"other":mode==="same-work"?"w":"previous",...(mode==="wrong-lane"?{sessionThreadId:"child"}:{})});
  expect(plan([root,interrupt,row("next",5)])).toMatchObject({type:"gap",reason:"consumed_turn_without_terminal"});
 });
+it("passes over a turn an earlier Work consumed and finished itself (an idle exit), and runs the next input",()=>{
+ const root=row("old",2,{processedAt:"2026-11-10T00:00:00Z"},{consumed_by_execution_id:"old",consumption_claim:{workId:"previous",generation:1,holder:"old-owner"}});
+ const done=row("done",3,{type:"session.status_idle",stopReason:{type:"end_turn"}},{execution_id:"old",environment_work:{workId:"previous",generation:1}});
+ expect(plan([root,done,row("next",5)])).toMatchObject({type:"run",root:{turnId:"next"}});
+ expect(plan([root,done])).toEqual({type:"idle",root:null});
+});
+it.each(["no-terminal","other-work-terminal","approval-pause","missing-claim"])("still refuses a consumed root it cannot prove settled by its own earlier Work: %s",mode=>{
+ const claimWork=mode==="same-work"?"w":"previous";
+ const root=row("old",2,{processedAt:"2026-11-10T00:00:00Z"},{consumed_by_execution_id:"old",...(mode==="missing-claim"?{}:{consumption_claim:{workId:claimWork,generation:1,holder:"old-owner"}})});
+ const rows=[root];
+ if(mode!=="no-terminal")rows.push(row("done",3,{type:"session.status_idle",stopReason:{type:mode==="approval-pause"?"requires_action":"end_turn",...(mode==="approval-pause"?{eventIds:["x"]}:{})}},
+  {execution_id:"old",environment_work:{workId:mode==="other-work-terminal"?"third":claimWork,generation:1}}));
+ rows.push(row("next",5));
+ expect(plan(rows)).toMatchObject({type:"gap"});
+});

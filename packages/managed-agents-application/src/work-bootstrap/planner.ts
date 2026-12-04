@@ -23,6 +23,20 @@ function interruptedPreviousWork(root:CanonicalWorkTurnRow,rows:readonly Canonic
    (event.sessionThreadId==null||lane(event)===lane(root.decoded.event));
  });
 }
+/** A turn an earlier Work consumed and finished itself: its consumption
+ * claim and its completion (a non-approval idle) both name that same other
+ * Work. That Work ended normally (an idle exit), so this one does not own the
+ * turn and has nothing to settle or republish for it: it is passed over, as an
+ * interrupted previous Work's root is. Never a terminal manufactured here. */
+function completedByPreviousWork(root:CanonicalWorkTurnRow,rows:readonly CanonicalWorkTurnRow[],claim:WorkFinalizationClaim):boolean {
+ const raw=JSON.parse(root.document) as {source_position?:{consumption_claim?:{workId?:unknown;generation?:unknown}}};
+ const consumed=raw.source_position?.consumption_claim;
+ if(!consumed||typeof consumed.workId!=="string"||!consumed.workId||consumed.workId===claim.workId||!Number.isSafeInteger(consumed.generation))return false;
+ const turnId=rootOf(root).turnId;
+ const completions=rows.filter(row=>row.decoded.event.type==="session.status_idle"&&row.decoded.executionId===turnId&&order(row,root)>0
+   &&(row.decoded.event as {stopReason?:{type?:string}}).stopReason?.type!=="requires_action");
+ return completions.length===1&&completions[0]!.decoded.environmentWork?.workId===consumed.workId;
+}
 /** Candidate only, never a claim/admission receipt. Caller must validate through
  * persistence + finalization.inspect, then consumption performs the real CAS. */
 export function planWorkBootstrap(input:{claim:WorkFinalizationClaim;revision:number;rows:readonly CanonicalWorkTurnRow[];budgetExhausted:boolean}):WorkBootstrapCandidate {
@@ -47,7 +61,7 @@ export function planWorkBootstrap(input:{claim:WorkFinalizationClaim;revision:nu
  for(const row of inputs){
   const root=rootOf(row);
   if(row.decoded.consumedByExecutionId!==root.turnId)continue;
-  if(interruptedPreviousWork(row,rows,claim))continue;
+  if(interruptedPreviousWork(row,rows,claim)||completedByPreviousWork(row,rows,claim))continue;
   const inspected=inspectCanonicalWorkTurn({rows,revision,sessionId:claim.sessionId,workId:claim.workId,generation:claim.generation,turnId:root.turnId});
   if(inspected.type!=="turn")return {...inspected,root};
   if(!inspected.terminal)return gap("consumed_turn_without_terminal",root);
