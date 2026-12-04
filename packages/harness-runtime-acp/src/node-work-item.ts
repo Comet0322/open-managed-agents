@@ -7,6 +7,7 @@ import type { NodeManagedAcpSupervisorAppOptions } from "./node-supervisor.js";
 import { createWorkFinalizationHttpClient, WorkFinalizationTransportError, type WorkFinalizationResult } from "./work-finalization-http.js";
 import { NodeManagedAcpStartupConfigurationFailure, NodeManagedAcpWorkItemFailure, type NodeManagedAcpWorkItemPhase } from "./work-item-failure.js";
 import { onWorkStopped } from "./work-stop-notice.js";
+import { createWorkInputsHttpClient } from "./work-inputs-http.js";
 import Anthropic from "@anthropic-ai/sdk";
 import {
   createClaimedEnvironmentWorkRunner,
@@ -465,6 +466,20 @@ export function createNodeManagedAcpWorkItemRunner(
             // Only a stop the input feed reported mid-turn: a turn the server
             // settles itself (an interrupted outcome evaluation) is stopped
             // through the heartbeat, and is not this runner's to end.
+            // A turn whose final input drain failed (an inputs read that did
+            // not say `stopped`, say one racing the stop) never heard of a
+            // stop it may have had. Ask the server once: a stopped Work's
+            // turn is settled as interrupted, never left consumed and open.
+            if (!workStopped && finalizationFailure?.phase === "drain-turn" && !terminalPublished) {
+              try {
+                const probe = await createWorkInputsHttpClient({ apiBaseUrl: capability.gatewayBaseUrl, sessionId, sessionsToken: capability.sessionsToken, fetch: options.fetch })
+                  .read({ cursor: null, limit: 1, signal: AbortSignal.timeout(10_000) });
+                if (probe.stopped === true) {
+                  workStopped = true;
+                  workItemDiagnostic("stop_found_after_drain_failure", { sessionId, workId, turnId: finalizationFailure.completion.turnId });
+                }
+              } catch { /* No answer: the failure stands as it is. */ }
+            }
             const stoppedMidTurn = workStopped;
             const interruptedTurn = finalizationFailure?.completion?.sessionId === sessionId ? finalizationFailure.completion.turnId : admittedTurn;
             if (stoppedMidTurn && interruptedTurn && !terminalPublished && failure.phase !== "startup") {
