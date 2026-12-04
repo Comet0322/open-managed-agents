@@ -1,17 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { createNodeEnvironmentWorkWorker, pauseIdleWorkSandbox } from "../../../packages/control-plane-node/src/lib/node-environment-work-worker";
+import { NodeSessionSandboxes, type NodeSessionSandboxOptions } from "../../../packages/control-plane-node/src/lib/node-session-sandbox";
 
-/** The SQL the pause asks: is there live Work for this Session? */
-function sql(live: boolean) {
+const IDLE_EXIT_MS = 60_000;
+const NOW = Date.parse("2026-12-04T12:00:00.000Z");
+
+/** The SQL the pause asks: is there live Work for this Session, and when was
+ * its last event? */
+function sql(live: boolean, lastEventAt: number | null) {
   const asked: unknown[][] = [];
   return { asked, client: { prepare: (query: string) => ({ bind: (...args: unknown[]) => ({ first: async () => {
     asked.push([query, ...args]);
+    if (query.includes("managed_session_events")) return { last: lastEventAt };
     return live ? { live: 1 } : null;
   } }) }) } };
 }
 
-function fixture(input: { live?: boolean; archived?: boolean; environmentArchived?: boolean } = {}) {
-  const db = sql(input.live ?? false);
+function fixture(input: { live?: boolean; archived?: boolean; environmentArchived?: boolean; lastEventAt?: number | null } = {}) {
+  const db = sql(input.live ?? false, input.lastEventAt === undefined ? NOW - IDLE_EXIT_MS - 2_000 : input.lastEventAt);
   const built: unknown[] = [];
   const session = { id: "sess", archivedAt: input.archived ? "2026-12-04T00:00:00Z" : null };
   const environment = { id: "env", archivedAt: input.environmentArchived ? "2026-12-04T00:00:00Z" : null };
@@ -19,13 +25,25 @@ function fixture(input: { live?: boolean; archived?: boolean; environmentArchive
     sql: db.client as never,
     sessions: { find: async () => session as never },
     environments: { find: async () => environment as never },
-    sandboxes: { build: (args: unknown) => { built.push(args); return { idlePause: async () => "paused" as const } as never; } },
-    workspaceId: "ws", environmentId: "env", sessionId: "sess",
+    sandboxes: { idlePauseSession: async (args: unknown) => { built.push(args); return "paused" as const; } },
+    workspaceId: "ws", environmentId: "env", sessionId: "sess", idleExitMs: IDLE_EXIT_MS, now: NOW,
   });
   return { db, built, pause };
 }
 
 describe("pause after an idle Work exit", () => {
+  it("only after an idle exit: a Work that ended seconds after the Session's last event keeps its sandbox", async () => {
+    // An interrupt or a failure ends the Work right after its last event.
+    for (const lastEventAt of [NOW - 3_000, NOW - IDLE_EXIT_MS * 0.5, null]) {
+      const f = fixture({ lastEventAt });
+      expect(await f.pause()).toBe("skipped");
+      expect(f.built).toEqual([]);
+    }
+    // Quiet for (most of) the idle window: the runner left on idle.
+    const quiet = fixture({ lastEventAt: NOW - IDLE_EXIT_MS * 0.8 });
+    expect(await quiet.pause()).toBe("paused");
+  });
+
   it("pauses the Session's sandbox through a fresh, unfenced session sandbox", async () => {
     const f = fixture();
     expect(await f.pause()).toBe("paused");
@@ -57,5 +75,24 @@ describe("OPENMA_WORK_IDLE_EXIT_MS on the host", () => {
     for (const value of [undefined, "", "120000", "off"]) {
       expect(() => createNodeEnvironmentWorkWorker({ config: config(value), sql: {}, work: {}, sandboxes: {}, capabilities: {}, application: () => ({}), onError: () => {} } as never)).not.toThrow();
     }
+  });
+});
+
+describe("NodeSessionSandboxes.idlePauseSession", () => {
+  it("pauses through a facade it never registers: get() keeps the Session's current one", async () => {
+    const sandboxes = new NodeSessionSandboxes({
+      createV1: async () => { throw new Error("unused"); },
+      storage: { attach: async () => {}, synchronize: async () => {} },
+      substitutions: async () => [], token: async () => "t", relay: () => null, isFenceActive: async () => true,
+      idlePauseMs: 60_000, warn: () => {},
+    } as unknown as NodeSessionSandboxOptions);
+    const context = {
+      workspaceId: "ws", session: { id: "sess", resources: [], vaultIds: [], agent: { id: "agent", version: 1 } },
+      environment: { id: "env", config: { type: "cloud", networking: { type: "unrestricted" } } },
+    } as unknown as Parameters<NodeSessionSandboxes["build"]>[0];
+    const current = sandboxes.build(context);
+    // No record: nothing to pause, but the facade question is what matters.
+    expect(await sandboxes.idlePauseSession(context)).toBe("skipped");
+    expect(sandboxes.get(context)).toBe(current);
   });
 });

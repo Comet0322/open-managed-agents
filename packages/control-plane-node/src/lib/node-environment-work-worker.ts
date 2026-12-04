@@ -76,27 +76,39 @@ function reservationReclaimMs(value: string | undefined): number {
 
 /** After a runner ended its Work on OPENMA_WORK_IDLE_EXIT_MS: pause the
  * Session's sandbox (snapshot, then the provider's pause), so it holds no pod
- * until the next input's Work opens and resumes it. Skipped when the Session
- * has live Work again (that Work opens the sandbox itself) or is archived
- * (its release owns the sandbox). The core pauses only a running record. */
+ * until the next input's Work opens and resumes it. Only for an idle exit:
+ * a Work's end is one only when the Session has been quiet (no event) for
+ * most of the idle window; an interrupt, a failure or a lost lease ends a
+ * Work seconds after its last event, and its sandbox stays up for the next
+ * input. Skipped too when the Session has live Work again (that Work opens
+ * the sandbox itself) or is archived (its release owns the sandbox). The core
+ * pauses only a running record. */
 export async function pauseIdleWorkSandbox(input: {
   sql: SqlClient;
   sessions: Pick<SqlSessionSource, "find">;
   environments: Pick<SqlSessionEnvironmentSource, "find">;
-  sandboxes: Pick<NodeSessionSandboxes, "build">;
+  sandboxes: Pick<NodeSessionSandboxes, "idlePauseSession">;
   workspaceId: string;
   environmentId: string;
   sessionId: string;
+  /** OPENMA_WORK_IDLE_EXIT_MS. */
+  idleExitMs: number;
+  now?: number;
 }): Promise<"paused" | "skipped"> {
   const live = await input.sql.prepare(
     "SELECT 1 AS live FROM managed_environment_work WHERE workspace_id = ? AND session_id = ? AND state IN ('queued', 'starting', 'active', 'stopping') LIMIT 1"
   ).bind(input.workspaceId, input.sessionId).first<{ live: number }>();
   if (live) return "skipped";
+  const last = await input.sql.prepare(
+    "SELECT MAX(processed_at) AS last FROM managed_session_events WHERE workspace_id = ? AND session_id = ?"
+  ).bind(input.workspaceId, input.sessionId).first<{ last: number | string | null }>();
+  const lastAt = last?.last == null ? Number.NaN : Number(last.last);
+  if (!Number.isFinite(lastAt) || (input.now ?? Date.now()) - lastAt < input.idleExitMs * 0.8) return "skipped";
   const session = await input.sessions.find({ workspaceId: input.workspaceId, sessionId: input.sessionId });
   const environment = await input.environments.find({ workspaceId: input.workspaceId, environmentId: input.environmentId });
   if (!session || session.archivedAt !== null || !environment || environment.archivedAt !== null) return "skipped";
   // The core logs sandbox_idle_paused when it pauses.
-  return input.sandboxes.build({ workspaceId: input.workspaceId, session, environment }).idlePause();
+  return input.sandboxes.idlePauseSession({ workspaceId: input.workspaceId, session, environment });
 }
 
 /** Node installs the existing unacknowledged-Work dispatcher. SQL discovers
@@ -426,7 +438,7 @@ export function createNodeEnvironmentWorkWorker(input: {
                     handle = await observed("native-start", () => sandbox.startManagedProcess(spec));
                   }
                   const suspend = idleExitMs === undefined ? undefined
-                    : async () => { await observed("idle-pause", () => pauseIdleWorkSandbox({ sql: input.sql, sessions, environments, sandboxes: input.sandboxes, ...scope, sessionId: delivery.sessionId })); };
+                    : async () => { await observed("idle-pause", () => pauseIdleWorkSandbox({ sql: input.sql, sessions, environments, sandboxes: input.sandboxes, ...scope, sessionId: delivery.sessionId, idleExitMs })); };
                   processes.set(JSON.stringify([scope.workspaceId, work.id, generation]), { observation: { ...delivery, generation, runtimeId: diagnosticRuntimeId(sandbox) }, slot, handle, current: owned, renew: () => sandbox.renewActivityTimeout(), ...(suspend === undefined ? {} : { suspend }) });
                 });
               });
