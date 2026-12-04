@@ -116,7 +116,8 @@ export function createWorkTurnCoordinator(options: WorkTurnCoordinatorOptions): 
         sessionsToken: input.sessionsToken, fetch: options.fetch, beforeRead: waitForFinalization,
       });
       workInputClient = client;
-      const reader = createWorkInputReader(client);
+      // The live pump: a stopped Work reaches the harness as user.interrupt.
+      const reader = createWorkInputReader(client, { deliverStop: true });
       // A native session accepts one mode setter at a time. Preserve input
       // admission order through mode verification and the consuming CAS.
       let admissionTail: Promise<void> = Promise.resolve();

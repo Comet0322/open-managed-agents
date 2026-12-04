@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { log, logError } from "@open-managed-agents/shared/log";
 
-type Claim={workspaceId:string;sessionId:string;environmentId:string;workId:string;generation:number;holder:string};
+type Claim={workspaceId:string;sessionId:string;environmentId:string;workId:string;generation:number;holder:string;stopping?:true};
 type Result={type:string;[key:string]:unknown};
 /** Private handler mounted by the Node and CF composition roots. Authenticate a sealed Work token
  * for the exact method/path and resolve holder from trusted claim state. Ordinary
@@ -33,8 +33,11 @@ export function buildWorkInputRoutes(dependencies:{
    let result:Result;
    if(action==="inputs-read") {
     if(Object.keys(value).some(k=>k!=="cursor"&&k!=="limit")||(value.cursor!==null&&typeof value.cursor!=="string")||!Number.isSafeInteger(value.limit)||Number(value.limit)<1||Number(value.limit)>200)return respond({error:"Invalid page"},400);
+    // The Work was stopped (an accepted user.interrupt): say so, read nothing.
+    if(claim.stopping===true)return respond({type:"stopped"},200);
     result=await (await dependencies.applicationFor(claim)).read({claim,cursor:value.cursor as string|null,limit:Number(value.limit)});
    }else {
+    if(claim.stopping===true)return respond({error:"Work credential required"},401);
     if(Object.keys(value).some(k=>!["inputId","turnId","expectedDocument","boundary","consumingTurnId","rootInputId","expectedRootDocument"].includes(k))||
       ["inputId","turnId","expectedDocument"].some(k=>typeof value[k]!=="string"||value[k]==="")||
       ["consumingTurnId","rootInputId","expectedRootDocument"].some(k=>value[k]!==undefined&&(typeof value[k]!=="string"||value[k]===""))||

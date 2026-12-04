@@ -357,11 +357,17 @@ export function createNodeManagedAcpWorkItemRunner(
           // does not end the prompt within the grace is stopped (its whole
           // process tree, tools included) and the turn settles as interrupted.
           let workStopped = false;
+          // Set only when the grace ran out and stopped the harness: a turn
+          // that completed in the meantime is an ordinary completion.
+          let stoppedByGrace = false;
           let stopGrace: ReturnType<typeof setTimeout> | undefined;
           const offWorkStopped = onWorkStopped(() => {
             if (workStopped) return;
             workStopped = true;
-            stopGrace = setTimeout(() => { void active?.stop("aborted").catch(() => undefined); }, options.interruptGraceMs ?? 3_000);
+            stopGrace = setTimeout(() => {
+              stoppedByGrace = true;
+              void active?.stop("aborted").catch(() => undefined);
+            }, options.interruptGraceMs ?? 3_000);
             stopGrace.unref?.();
           });
           try {
@@ -396,9 +402,10 @@ export function createNodeManagedAcpWorkItemRunner(
             });
             phase = "run";
             const result = await active.completed;
-            // A harness stopped because the Work was stopped mid-turn ends
-            // with any exit code; the turn still needs its interrupted terminal.
-            if (workStopped) throw new Error("Managed Environment Work was stopped mid-turn");
+            if (stopGrace !== undefined) clearTimeout(stopGrace);
+            // A harness the grace stopped ends with any exit code; its turn
+            // still needs a terminal.
+            if (stoppedByGrace) throw new Error("Managed Environment Work was stopped mid-turn");
             workSignal.throwIfAborted();
             if (result.exitCode !== 0) {
               throw new Error(`ACP harness exited with code ${String(result.exitCode)}`);

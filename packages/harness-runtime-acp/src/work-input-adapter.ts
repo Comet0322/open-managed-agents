@@ -13,13 +13,13 @@ function wire(value: unknown): unknown {
  if(value===null || typeof value!=="object") return value;
  return Object.fromEntries(Object.entries(value).map(([key,value])=>[names[key]??key,nested.has(key)?wire(value):value]));
 }
-/** The input feed refuses a claim whose Work was stopped (401) or moved on
- * (409). A user.interrupt reaches in-sandbox Work only that way: the server
- * stops the Work when it accepts the interrupt, and the feed carries inputs,
- * never interrupts. */
-const workStopped = (error: unknown) => error instanceof Error && /^Work inputs HTTP (401|409)$/.test(error.message);
-
-export function createWorkInputReader(client: ReturnType<typeof createWorkInputsHttpClient>) {
+/** deliverStop: the live pump's reader. When the server says the Work was
+ * stopped (an accepted user.interrupt stops it; the feed carries inputs,
+ * never interrupts), hand the harness one user.interrupt, so its own path
+ * cancels the active ACP turn, then a finished, empty feed, so the turn's
+ * drain completes. Any other reader (recovery history) treats it as an
+ * error, as it does every refusal. */
+export function createWorkInputReader(client: ReturnType<typeof createWorkInputsHttpClient>, options: { deliverStop?: boolean } = {}) {
  const readLocations = new WeakMap<object, {cursor: string | null; limit: number}>();
  const originals = new WeakMap<object,{inputId:string;turnId:string;expectedDocument:string}>();
  // Where the feed stopped; the pump reads on from there and gets nothing.
@@ -27,16 +27,9 @@ export function createWorkInputReader(client: ReturnType<typeof createWorkInputs
  return {
   async read(input: {cursor:string|null;limit:number;signal:AbortSignal}) {
    if (stoppedAt !== undefined && input.cursor === stoppedAt) return {events:[] as WorkWireInput[],cursor:stoppedAt,hasMore:false};
-   let page: Awaited<ReturnType<typeof client.read>>;
-   try { page=await client.read(input); }
-   catch (error) {
-    if (!workStopped(error) || stoppedAt !== undefined) throw error;
-    // Hand the harness the interrupt it would otherwise never see: its own
-    // user.interrupt path cancels the active ACP turn (the agent stops its
-    // tools) and the turn finalizes as interrupted, through the finalization
-    // endpoints a stopping claim may still use. Then the feed is drained:
-    // empty from here, so the turn's drain completes instead of failing.
-    // A claim truly lost is still refused there, by the server's fence.
+   const page=await client.read(input);
+   if (page.stopped) {
+    if (!options.deliverStop || stoppedAt !== undefined) throw new Error("Work inputs stopped");
     stoppedAt = `${input.cursor ?? ""}#work-stopped`;
     noticeWorkStopped();
     const interrupt: WorkWireInput = {id:`sevt_work_stopped_${randomUUID()}`,type:"user.interrupt",processed_at:new Date().toISOString()};

@@ -36,3 +36,15 @@ it("passes explicit ownership evidence but rejects incomplete or extraneous root
  expect((await send("inputs-consume",body)).status).toBe(409);expect(calls[1]).toEqual({...body,claim});
  for(const patch of [{rootInputId:undefined},{expectedRootDocument:undefined},{consumingTurnId:"dispatch-answer"},{consumingTurnId:undefined},{consumingTurnId:1},{holder:"forged"}])expect((await send("inputs-consume",{...body,...patch})).status).toBe(400);
 });
+it("answers a stopping Work's read with stopped, reading nothing, and refuses its consumption",async()=>{
+ const calls:unknown[]=[];
+ const routes=buildWorkInputRoutes({authenticate:async()=>({...claim,stopping:true}),applicationFor:async()=>({
+  read:async input=>{calls.push(input);return {type:"page",rows:[],cursor:null,hasMore:false};},
+  consume:async input=>{calls.push(input);return {type:"consumed"};},
+ })});
+ const send=(action:string,body:unknown)=>routes.request("/s/"+action,{method:"POST",headers:{authorization:"Bearer work","content-type":"application/json"},body:JSON.stringify(body)});
+ const read=await send("inputs-read",{cursor:null,limit:2});
+ expect(read.status).toBe(200);expect(await read.json()).toEqual({type:"stopped"});
+ expect((await send("inputs-consume",{inputId:"i",turnId:"i",expectedDocument:"{}",boundary:"before_dispatch"})).status).toBe(401);
+ expect(calls).toEqual([]);
+});

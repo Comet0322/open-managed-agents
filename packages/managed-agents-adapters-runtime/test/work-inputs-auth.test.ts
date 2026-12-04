@@ -19,3 +19,15 @@ it("does not disguise an unavailable claim database as an invalid credential",as
  const failure=new Error("database unavailable");
  await expect(tokens.authenticateWorkInputBearer({token,path:"/v1/oma/sessions/s/inputs-read",method:"POST",crypto,now:()=>now,find:async()=>{throw failure;}})).rejects.toBe(failure);
 });
+it("admits a stopping Work only to read, flagged, with every other check unchanged",async()=>{
+  const stopping = {...record,work:{...record.work,state:"stopping"}};
+  const authenticate = (value=stopping, path="/v1/oma/sessions/s/inputs-read") => tokens.authenticateWorkInputBearer({token,path,method:"POST",crypto,now:()=>now,find:async()=>value as never});
+  expect(await authenticate()).toEqual({workspaceId:"ws",sessionId:"s",environmentId:"env",workId:"w",generation:2,holder:"trusted",stopping:true});
+  // Consuming input is never allowed once stopping.
+  expect(await authenticate(stopping,"/v1/oma/sessions/s/inputs-consume")).toBeNull();
+  // A lapsed lease, a successor's generation or a stopped Work stay refused.
+  for(const value of [{...stopping,claim:{...stopping.claim,claimedAt:new Date(+now-90000).toISOString()}},{...stopping,claim:{...stopping.claim,generation:3}},{...stopping,work:{...stopping.work,state:"stopped"}}])
+    expect(await authenticate(value as typeof stopping)).toBeNull();
+  // An active Work is not flagged.
+  expect(await authenticate(record as typeof stopping)).not.toHaveProperty("stopping");
+});

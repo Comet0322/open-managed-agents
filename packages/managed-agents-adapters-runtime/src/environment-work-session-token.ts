@@ -407,6 +407,7 @@ export async function authenticateWorkInputBearer(input: {
   } | null>;
 }): Promise<import("@open-managed-agents/managed-agents-application").WorkInputClaim | null> {
   let holder: string | null = null;
+  let stopping = false;
   let lookupFailure: { error: unknown } | undefined;
   const resolved = await authenticateEnvironmentWorkSessionBearer({
     ...input,
@@ -416,17 +417,22 @@ export async function authenticateWorkInputBearer(input: {
       let current;
       try { current = await input.find(claim); }
       catch (error) { lookupFailure = { error }; return false; }
+      // A stopping Work (an accepted user.interrupt stops it) may still read,
+      // only to be told so: the read answers "stopped" and reads nothing.
+      const readingStopped = current?.work.state === "stopping" && input.path.endsWith("/inputs-read");
       if (!current || current.work.data.type !== "session" || current.work.data.id !== claim.sessionId ||
-        !["starting", "active"].includes(current.work.state) || current.secret.sessionsToken !== input.token ||
+        !(["starting", "active"].includes(current.work.state) || readingStopped) || current.secret.sessionsToken !== input.token ||
         current.claim?.generation !== claim.generation || !current.claim.workerId ||
         !(Date.parse(current.claim.claimedAt) + current.heartbeatTtlSeconds * 1000 > input.now().getTime())) return false;
       holder = current.claim.workerId;
+      stopping = readingStopped;
       return true;
     },
   });
   if (lookupFailure) throw lookupFailure.error;
   return resolved && holder ? { workspaceId: resolved.workspaceId, sessionId: resolved.sessionId,
-    environmentId: resolved.environmentId, workId: resolved.workId, generation: resolved.generation, holder } : null;
+    environmentId: resolved.environmentId, workId: resolved.workId, generation: resolved.generation, holder,
+    ...(stopping ? { stopping: true } : {}) } : null;
 }
 
 /** Finalization capability shares the sealed Work envelope and persisted holder

@@ -717,10 +717,15 @@ export async function createManagedNodeRuntime(
     sessionStarted: (input: Parameters<typeof routedSessionLifecycle.sessionStarted>[0]) => routedSessionLifecycle.sessionStarted(input),
     sessionStopped: async (input: Parameters<typeof routedSessionLifecycle.sessionStopped>[0]) => {
       await routedSessionLifecycle.sessionStopped(input);
-      if (await resolveSessionSandboxMode(input.session, openAIAgentsSecrets) === "none") return;
-      const context = { workspaceId: input.workspaceId, session: input.session, environment: { id: input.session.environmentId } as Parameters<typeof sessionSandboxes.releaseSession>[0]["environment"] };
-      await sessionSandboxes.releaseSession(context).catch((error: unknown) =>
-        logger.warn({ op: "node.session.sandbox_release_failed", session_id: input.sessionId, error: error instanceof Error ? error.message : String(error) }, "Session sandbox release failed"));
+      // Best effort, like the router's own deletion cleanup: never turn a
+      // completed stop or DELETE into an error.
+      try {
+        if (await resolveSessionSandboxMode(input.session, openAIAgentsSecrets) === "none") return;
+        const context = { workspaceId: input.workspaceId, session: input.session, environment: { id: input.session.environmentId } as Parameters<typeof sessionSandboxes.releaseSession>[0]["environment"] };
+        await sessionSandboxes.releaseSession(context);
+      } catch (error) {
+        logger.warn({ op: "node.session.sandbox_release_failed", session_id: input.sessionId, error: error instanceof Error ? error.message : String(error) }, "Session sandbox release failed");
+      }
     },
   });
   const managedResourceCipher = secrets === null

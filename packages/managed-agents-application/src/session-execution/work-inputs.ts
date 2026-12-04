@@ -2,6 +2,8 @@
 export interface WorkInputClaim {
   workspaceId: string; sessionId: string; environmentId: string;
   workId: string; generation: number; holder: string;
+  /** The Work is stopping (inputs-read only): the read answers "stopped". */
+  stopping?: true;
 }
 export interface WorkInputPosition { revision: number; index: number }
 export interface WorkInputRow {

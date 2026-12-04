@@ -73,6 +73,8 @@ export function createWorkInputsHttpClient(options: {
   return {
     async read(input: { cursor: string | null; limit: number; signal: AbortSignal }): Promise<{
       rows: WorkInputHttpRow[]; cursor: string | null; hasMore: boolean;
+      /** The server says the Work was stopped (an accepted user.interrupt). */
+      stopped?: true;
     }> {
       if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 200) throw new TypeError("Invalid Work input limit");
       await options.beforeRead?.(input.signal);
@@ -80,6 +82,9 @@ export function createWorkInputsHttpClient(options: {
       let value: unknown;
       try { value = await post("inputs-read", { cursor: input.cursor, limit: input.limit }, input.signal, true); }
       finally { endRead(); }
+      if (record(value) && value.type === "stopped" && Object.keys(value).length === 1) {
+        return { rows: [], cursor: input.cursor, hasMore: false, stopped: true };
+      }
       const invalid = () => new Error("Invalid Work input page");
       if (!record(value) || value.type !== "page" || !Array.isArray(value.rows) || value.rows.length > input.limit ||
           typeof value.hasMore !== "boolean" || (value.cursor !== null && (typeof value.cursor !== "string" || !value.cursor)) ||
